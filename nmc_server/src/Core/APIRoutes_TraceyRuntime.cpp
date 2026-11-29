@@ -136,11 +136,16 @@ namespace NMC::Server {
         agent.metrics["managed_resource_region"] = region;
         agent.metrics["managed_since_epoch_ms"] = nowMs;
         if (!statusAddr.empty()) {
+            // Provisioning requests are authenticated operator calls and the
+            // bootstrap sidecar address is server configuration, so both are
+            // trusted status addresses.
             agent.statusAddr = statusAddr;
+            agent.statusAddrTrusted = true;
+            agent.statusAddrOrigin = "provisioning";
             agent.nextQueryEpochMs = nowMs;
             TraceyEndpoint endpoint;
             if (parseTraceyEndpoint(statusAddr, endpoint)) {
-                agent.linkSecurity = deriveLinkSecurity(agent.signaturePresent, &endpoint, traceyTlsVerify);
+                agent.linkSecurity = deriveLinkSecurity(agent.signatureVerified, &endpoint, traceyTlsVerify);
             }
         }
         if (agent.linkState.empty()) {
@@ -202,6 +207,10 @@ namespace NMC::Server {
                 {"stale", agent.stale},
                 {"status_reachable", agent.statusReachable},
                 {"signature_present", agent.signaturePresent},
+                {"signature_verified", agent.signatureVerified},
+                {"status_addr_trusted", agent.statusAddrTrusted},
+                {"status_addr_origin", agent.statusAddrOrigin},
+                {"last_announcement_ts_ms", agent.lastAnnouncementTsMs},
                 {"coordinator", agent.coordinator},
                 {"coordinator_epoch", agent.coordinatorEpoch},
                 {"score", agent.score}
@@ -310,6 +319,12 @@ namespace NMC::Server {
         agent.stale = payload.value("stale", false);
         agent.statusReachable = payload.value("status_reachable", false);
         agent.signaturePresent = payload.value("signature_present", false);
+        agent.signatureVerified = payload.value("signature_verified", false);
+        // Snapshots written before NMC-G02 carry no trust marker, so their
+        // addresses start untrusted until a verified source re-confirms them.
+        agent.statusAddrTrusted = payload.value("status_addr_trusted", false);
+        agent.statusAddrOrigin = payload.value("status_addr_origin", "");
+        agent.lastAnnouncementTsMs = payload.value("last_announcement_ts_ms", 0LL);
         agent.coordinator = payload.value("coordinator", false);
         agent.coordinatorEpoch = payload.value("coordinator_epoch", 0LL);
         agent.score = payload.value("score", 0LL);
@@ -590,7 +605,10 @@ namespace NMC::Server {
         while (!stopTraceyDiscovery.load()) {
             const int64_t nowMs = nowEpochMs();
 
-            if (sockFd < 0 && nowMs >= nextBindAttemptMs) {
+            // Without a trusted key (and with signatures required) nothing
+            // that arrives on the socket could be accepted, so do not bind it
+            // at all; the loop still runs status polling below.
+            if (sockFd < 0 && nowMs >= nextBindAttemptMs && traceyDiscoveryInactiveReason.empty()) {
                 sockFd = ::socket(AF_INET, SOCK_DGRAM, 0);
                 if (sockFd < 0) {
                     nextBindAttemptMs = nowMs + 3000;
@@ -649,14 +667,12 @@ namespace NMC::Server {
                             }
                         }
 
-                        auto payload = nlohmann::json::parse(buffer.data(), buffer.data() + bytes, nullptr, false);
-                        if (payload.is_object()) {
-                            try {
-                                ingestTraceyDiscoveryAnnouncement(payload, senderAddress, nowEpochMs());
-                            } catch (const std::exception& e) {
-                                std::cerr << "[WARN] Ignoring invalid Tracey discovery payload from "
-                                          << senderAddress << ": " << e.what() << std::endl;
-                            }
+                        try {
+                            ingestTraceyDiscoveryDatagram(std::string_view(buffer.data(), static_cast<size_t>(bytes)),
+                                                          senderAddress, nowEpochMs());
+                        } catch (const std::exception& e) {
+                            std::cerr << "[WARN] Ignoring invalid Tracey discovery payload from "
+                                      << senderAddress << ": " << e.what() << std::endl;
                         }
                     } else if (bytes < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
                         std::cerr << "[WARN] Tracey discovery recvfrom() failed: " << std::strerror(errno) << std::endl;
@@ -678,7 +694,12 @@ namespace NMC::Server {
             if (maintenanceNowMs - lastMaintenanceMs >= 1000) {
                 markTraceyStaleAgents(maintenanceNowMs);
 
-                std::vector<std::pair<std::string, std::string>> dueStatusPolls;
+                struct DueStatusPoll {
+                    std::string agentId;
+                    std::string statusAddr;
+                    bool trusted{false};
+                };
+                std::vector<DueStatusPoll> dueStatusPolls;
                 {
                     std::lock_guard<std::mutex> lock(dataMutex);
                     dueStatusPolls.reserve(traceyAgents.size());
@@ -687,14 +708,14 @@ namespace NMC::Server {
                             continue;
                         }
                         if (agent.nextQueryEpochMs <= 0 || maintenanceNowMs >= agent.nextQueryEpochMs) {
-                            dueStatusPolls.emplace_back(id, agent.statusAddr);
+                            dueStatusPolls.push_back({id, agent.statusAddr, agent.statusAddrTrusted});
                             agent.nextQueryEpochMs = maintenanceNowMs + traceyStatusPollMs;
                         }
                     }
                 }
 
                 for (const auto& pendingPoll : dueStatusPolls) {
-                    pollTraceyStatus(pendingPoll.first, pendingPoll.second, maintenanceNowMs);
+                    pollTraceyStatus(pendingPoll.agentId, pendingPoll.statusAddr, pendingPoll.trusted, maintenanceNowMs);
                 }
 
                 lastMaintenanceMs = maintenanceNowMs;
@@ -1125,42 +1146,122 @@ namespace NMC::Server {
         scheduleTraceyStateSnapshotLocked(persistedEntry.tsMs);
     }
 
+    void APIRoutes::ingestTraceyDiscoveryDatagram(std::string_view datagram,
+                                                  const std::string& senderAddress,
+                                                  int64_t receivedAtMs) {
+        // Rate-limit refusal logs: an attacker must not be able to flood the
+        // log by spraying datagrams. Counters still record every refusal.
+        auto logRefusal = [&](const std::string& why) {
+            int64_t lastLog = traceyDiscoveryLastRejectLogMs.load();
+            if (receivedAtMs - lastLog >= 10000 &&
+                traceyDiscoveryLastRejectLogMs.compare_exchange_strong(lastLog, receivedAtMs)) {
+                std::cerr << "[WARN] Refused Tracey discovery datagram from " << senderAddress << ": " << why
+                          << " (further refusals are counted, not logged, for 10 s)" << std::endl;
+            }
+        };
+
+        const bool enforceSignature = traceyRequireSignature || !traceyDiscoveryKeyring.empty();
+        if (!enforceSignature) {
+            // Explicit opt-out (NMC_TRACEY_REQUIRE_SIGNATURE=false and no
+            // keys): accept the legacy lenient format as display-only data.
+            auto payload = nlohmann::json::parse(datagram.begin(), datagram.end(), nullptr, false);
+            if (!payload.is_object()) {
+                traceyDiscoveryRejectedMalformed.fetch_add(1);
+                return;
+            }
+            ingestTraceyDiscoveryAnnouncement(payload, senderAddress, receivedAtMs, false);
+            return;
+        }
+
+        TraceyDiscovery::Announcement announcement;
+        std::string reason;
+        if (!TraceyDiscovery::parseAnnouncement(datagram, announcement, reason)) {
+            traceyDiscoveryRejectedMalformed.fetch_add(1);
+            logRefusal("malformed announcement (" + reason + ")");
+            return;
+        }
+        if (!TraceyDiscovery::verifySignature(announcement, traceyDiscoveryKeyring)) {
+            traceyDiscoveryRejectedSignature.fetch_add(1);
+            logRefusal("signature for agent '" + announcement.agentId + "' does not verify against any trusted key");
+            return;
+        }
+        // Only the signed fields go further; aliases and unsigned extras in
+        // the datagram are discarded here.
+        nlohmann::json signedPayload = announcement.toSignedJson();
+        signedPayload["signature"] = announcement.signature;
+        ingestTraceyDiscoveryAnnouncement(signedPayload, senderAddress, receivedAtMs, true);
+    }
+
     void APIRoutes::ingestTraceyDiscoveryAnnouncement(const nlohmann::json& payload,
                                                       const std::string& senderAddress,
-                                                      int64_t receivedAtMs) {
+                                                      int64_t receivedAtMs,
+                                                      bool verified) {
         if (!payload.is_object()) {
             return;
         }
 
-        const std::string agentId = firstStringValue(payload, {"agent_id", "agentId", "id"});
+        const std::string agentId = verified
+                                    ? payload.value("agent_id", "")
+                                    : firstStringValue(payload, {"agent_id", "agentId", "id"});
         if (agentId.empty()) {
             return;
         }
 
-        const int64_t announcedTsMs = firstInt64Value(payload, {"ts_ms", "timestamp_ms"}, receivedAtMs);
+        // Same clock-skew window Tracey peers apply (MAX_FUTURE_SKEW_MS).
+        constexpr int64_t kMaxFutureSkewMs = 30000;
+        const int64_t announcedTsMs = verified
+                                      ? payload.value("ts_ms", static_cast<int64_t>(0))
+                                      : firstInt64Value(payload, {"ts_ms", "timestamp_ms"}, receivedAtMs);
         if (announcedTsMs > 0 && receivedAtMs >= announcedTsMs && (receivedAtMs - announcedTsMs) > traceyDiscoveryMaxAgeMs) {
+            return;
+        }
+        if (announcedTsMs > receivedAtMs + kMaxFutureSkewMs) {
+            traceyDiscoveryRejectedReplay.fetch_add(1);
             return;
         }
 
         const bool signaturePresent =
                 payload.contains("signature") && payload["signature"].is_string() && !trim(payload["signature"].get<std::string>()).empty();
-        if (traceyRequireSignature && !signaturePresent) {
+        if (traceyRequireSignature && !verified) {
             return;
         }
 
-        const std::string announceAddr = firstStringValue(payload, {"addr", "announce_addr", "announceAddr"});
-        const std::string rawStatusAddr = firstStringValue(payload, {"status_addr", "statusAddr"});
+        const std::string announceAddr = verified
+                                         ? payload.value("addr", "")
+                                         : firstStringValue(payload, {"addr", "announce_addr", "announceAddr"});
+        const std::string rawStatusAddr = verified
+                                          ? payload.value("status_addr", "")
+                                          : firstStringValue(payload, {"status_addr", "statusAddr"});
         TraceyEndpoint endpoint;
         const bool hasEndpoint = !rawStatusAddr.empty() && parseTraceyEndpoint(rawStatusAddr, endpoint);
         const bool endpointAllowed = hasEndpoint && isLocalOrPrivateHost(endpoint.host, traceyAllowPublicAddr);
 
         std::lock_guard<std::mutex> lock(dataMutex);
+        auto existing = traceyAgents.find(agentId);
+        if (existing == traceyAgents.end() && traceyAgents.size() >= traceyMaxAgents) {
+            // Bounded inventory: discovery may not grow it without limit.
+            traceyDiscoveryRejectedCapacity.fetch_add(1);
+            return;
+        }
+        if (verified && existing != traceyAgents.end() && announcedTsMs <= existing->second.lastAnnouncementTsMs) {
+            // A captured announcement replayed later (or out of order) is
+            // ignored: verified timestamps must strictly increase per agent.
+            traceyDiscoveryRejectedReplay.fetch_add(1);
+            return;
+        }
         auto& agent = traceyAgents[agentId];
+        // An unverified announcement may describe an agent but may not
+        // change where Continuum sends requests for one it already trusts.
+        const bool mayChangeStatusAddr = verified || !agent.statusAddrTrusted;
         const std::string previousStatus = agent.status;
         const std::string previousLinkState = agent.linkState;
         agent.agentId = agentId;
         agent.source = mergeTraceySource(agent.source, "discovery");
         agent.signaturePresent = signaturePresent;
+        agent.signatureVerified = verified;
+        if (verified) {
+            agent.lastAnnouncementTsMs = announcedTsMs;
+        }
         agent.lastAnnouncementEpochMs = receivedAtMs;
         agent.lastSeenEpochMs = std::max(agent.lastSeenEpochMs, receivedAtMs);
         agent.stale = false;
@@ -1190,26 +1291,29 @@ namespace NMC::Server {
             agent.score = payload["score"].get<int64_t>();
         }
 
-        if (hasEndpoint && endpointAllowed) {
+        const bool statusAddrRefused = hasEndpoint && endpointAllowed && !mayChangeStatusAddr &&
+                                       agent.statusAddr != endpoint.normalized;
+        if (hasEndpoint && endpointAllowed && mayChangeStatusAddr) {
             agent.statusAddr = endpoint.normalized;
+            agent.statusAddrTrusted = verified;
+            agent.statusAddrOrigin = verified ? "discovery-verified" : "discovery-unverified";
             agent.nextQueryEpochMs = receivedAtMs;
             if (agent.linkState.empty() || agent.linkState == "offline") {
                 agent.linkState = "discovered";
             }
-            agent.linkSecurity = deriveLinkSecurity(signaturePresent, &endpoint, traceyTlsVerify);
+            agent.linkSecurity = deriveLinkSecurity(verified, &endpoint, traceyTlsVerify);
             if (agent.lastError == "Status endpoint is invalid or disallowed by policy.") {
                 agent.lastError.clear();
             }
-        } else if (!rawStatusAddr.empty()) {
+        } else if (statusAddrRefused) {
+            agent.lastError = "Unverified discovery announcement tried to change a trusted status address.";
+        } else if (!rawStatusAddr.empty() && !(hasEndpoint && endpointAllowed)) {
             agent.lastError = "Status endpoint is invalid or disallowed by policy.";
             agent.linkState = "discovered";
-            agent.linkSecurity = deriveLinkSecurity(signaturePresent, nullptr, traceyTlsVerify);
-            if (agent.statusAddr.empty()) {
-                agent.statusAddr = rawStatusAddr;
-            }
-        } else {
-            agent.linkState = "announcement-only";
-            agent.linkSecurity = deriveLinkSecurity(signaturePresent, nullptr, traceyTlsVerify);
+            agent.linkSecurity = deriveLinkSecurity(verified, nullptr, traceyTlsVerify);
+        } else if (rawStatusAddr.empty()) {
+            agent.linkState = agent.statusAddr.empty() ? "announcement-only" : agent.linkState;
+            agent.linkSecurity = deriveLinkSecurity(verified, nullptr, traceyTlsVerify);
         }
 
         if (normalizeTraceyStatus(previousStatus) != normalizeTraceyStatus(agent.status)) {
@@ -1240,6 +1344,20 @@ namespace NMC::Server {
                     }
             );
         }
+        if (statusAddrRefused) {
+            appendTraceyAgentLogLocked(
+                    agent.agentId,
+                    receivedAtMs,
+                    "warn",
+                    "discovery",
+                    "Ignored an unverified discovery announcement that tried to change a trusted status address.",
+                    {
+                            {"trusted_status_addr", agent.statusAddr},
+                            {"announced_status_addr", endpoint.normalized},
+                            {"sender", senderAddress}
+                    }
+            );
+        }
         if (!rawStatusAddr.empty() && !(hasEndpoint && endpointAllowed)) {
             appendTraceyAgentLogLocked(
                     agent.agentId,
@@ -1256,7 +1374,98 @@ namespace NMC::Server {
         appendTraceyStatusSampleLocked(agent, receivedAtMs, "discovery");
     }
 
-    void APIRoutes::pollTraceyStatus(const std::string& agentId, const std::string& statusAddr, int64_t nowMs) {
+    APIRoutes::TraceyHttpResult APIRoutes::sendTraceyAgentRequest(const std::string& statusAddr,
+                                                                  const std::string& method,
+                                                                  const std::string& path,
+                                                                  httplib::Headers headers,
+                                                                  const std::string& body,
+                                                                  bool statusAddrTrusted) const {
+        TraceyHttpResult out;
+        TraceyEndpoint endpoint;
+        if (!parseTraceyEndpoint(statusAddr, endpoint)) {
+            out.error = "Invalid status endpoint.";
+            return out;
+        }
+        const int timeoutSec = static_cast<int>(std::max<int64_t>(1, (traceyStatusTimeoutMs + 999) / 1000));
+        const int resolveTimeoutMs = static_cast<int>(std::min<int64_t>(traceyStatusTimeoutMs, 2000));
+
+        // Decide whether the bearer may go to this destination. All three
+        // conditions must hold: a token is configured, the address came from
+        // a trusted source, and every resolved address is allowlisted.
+        std::string pinnedAddress;
+        if (traceyStatusBearerToken.empty()) {
+            out.credentialNote = "no status bearer token is configured";
+        } else if (!statusAddrTrusted) {
+            out.credentialNote = "status address is not from a verified source";
+        } else {
+            const auto pinned = NetSecurity::pinToAllowlist(endpoint.host, traceyStatusBearerCidrs, resolveTimeoutMs);
+            if (!pinned.allowed) {
+                out.credentialNote = "destination not in NMC_TRACEY_STATUS_BEARER_CIDRS: " + pinned.reason;
+            } else {
+                pinnedAddress = pinned.address;
+                headers.emplace("Authorization", "Bearer " + traceyStatusBearerToken);
+                out.credentialAttached = true;
+            }
+        }
+
+        httplib::Request request;
+        request.method = method;
+        request.path = path;
+        request.headers = std::move(headers);
+        request.body = body;
+        const size_t maxBody = traceyStatusMaxBodyBytes;
+        request.content_receiver = [&out, maxBody](const char* data, size_t length, uint64_t, uint64_t) {
+            if (out.body.size() + length > maxBody) {
+                out.truncated = true;
+                return false;
+            }
+            out.body.append(data, length);
+            return true;
+        };
+
+        auto execute = [&](auto& client) {
+            client.set_connection_timeout(timeoutSec);
+            client.set_read_timeout(timeoutSec);
+            client.set_write_timeout(timeoutSec);
+            if (!pinnedAddress.empty() && !NetSecurity::isIpLiteral(endpoint.host)) {
+                // Connect to the address that was checked; Host and SNI keep
+                // the original name.
+                client.set_hostname_addr_map({{endpoint.host, pinnedAddress}});
+            }
+            httplib::Response response;
+            httplib::Error error = httplib::Error::Success;
+            const bool sent = client.send(request, response, error);
+            if (out.truncated) {
+                out.error = "Response exceeded " + std::to_string(maxBody) + " bytes.";
+                return;
+            }
+            if (!sent) {
+                out.error = httplib::to_string(error);
+                return;
+            }
+            out.transportOk = true;
+            out.status = response.status;
+        };
+
+        if (endpoint.https) {
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+            httplib::SSLClient client(endpoint.host, endpoint.port);
+            client.enable_server_certificate_verification(traceyTlsVerify);
+            execute(client);
+#else
+            out.error = "HTTPS is unavailable: httplib lacks OpenSSL support.";
+#endif
+        } else {
+            httplib::Client client(endpoint.host, endpoint.port);
+            execute(client);
+        }
+        return out;
+    }
+
+    void APIRoutes::pollTraceyStatus(const std::string& agentId,
+                                     const std::string& statusAddr,
+                                     bool statusAddrTrusted,
+                                     int64_t nowMs) {
         auto markFailure = [&](const std::string& message,
                                const TraceyEndpoint* endpoint = nullptr,
                                bool discardStatusSnapshot = false) {
@@ -1266,7 +1475,9 @@ namespace NMC::Server {
             if (agent.agentId.empty()) {
                 agent.agentId = agentId;
             }
-            if (!statusAddr.empty()) {
+            // Never rewrite the address here: a verified source may have
+            // replaced it while this poll was in flight.
+            if (agent.statusAddr.empty()) {
                 agent.statusAddr = statusAddr;
             }
             agent.statusReachable = false;
@@ -1279,7 +1490,7 @@ namespace NMC::Server {
             if (discardStatusSnapshot && agent.metrics.is_object()) {
                 agent.metrics.erase("status_snapshot");
             }
-            agent.linkSecurity = deriveLinkSecurity(agent.signaturePresent, endpoint, traceyTlsVerify);
+            agent.linkSecurity = deriveLinkSecurity(agent.signatureVerified, endpoint, traceyTlsVerify);
             const std::string currentStatus = normalizeTraceyStatus(agent.status);
             appendTraceyAgentLogLocked(
                     agent.agentId,
@@ -1309,43 +1520,25 @@ namespace NMC::Server {
         }
 
         const std::string statusPath = buildTraceyStatusPath(endpoint);
-        const int timeoutSec = static_cast<int>(std::max<int64_t>(1, (traceyStatusTimeoutMs + 999) / 1000));
-        httplib::Headers headers{{"Accept", "application/json"}, {"X-Tracey-Proxy-Hop", "1"}};
-        if (!traceyStatusBearerToken.empty()) {
-            headers.emplace("Authorization", "Bearer " + traceyStatusBearerToken);
-        }
+        const TraceyHttpResult result = sendTraceyAgentRequest(
+                endpoint.normalized,
+                "GET",
+                statusPath,
+                httplib::Headers{{"Accept", "application/json"}, {"X-Tracey-Proxy-Hop", "1"}},
+                "",
+                statusAddrTrusted
+        );
 
-        httplib::Result result;
-        if (endpoint.https) {
-#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
-            httplib::SSLClient client(endpoint.host, endpoint.port);
-            client.enable_server_certificate_verification(traceyTlsVerify);
-            client.set_connection_timeout(timeoutSec);
-            client.set_read_timeout(timeoutSec);
-            client.set_write_timeout(timeoutSec);
-            result = client.Get(statusPath.c_str(), headers);
-#else
-            markFailure("HTTPS status polling is unavailable: httplib lacks OpenSSL support.", &endpoint);
-            return;
-#endif
-        } else {
-            httplib::Client client(endpoint.host, endpoint.port);
-            client.set_connection_timeout(timeoutSec);
-            client.set_read_timeout(timeoutSec);
-            client.set_write_timeout(timeoutSec);
-            result = client.Get(statusPath.c_str(), headers);
-        }
-
-        if (!result) {
-            markFailure("Status poll failed: " + httplib::to_string(result.error()), &endpoint);
+        if (!result.transportOk) {
+            markFailure("Status poll failed: " + result.error, &endpoint, result.truncated);
             return;
         }
-        if (result->status < 200 || result->status >= 300) {
-            markFailure("Status endpoint returned HTTP " + std::to_string(result->status) + ".", &endpoint);
+        if (result.status < 200 || result.status >= 300) {
+            markFailure("Status endpoint returned HTTP " + std::to_string(result.status) + ".", &endpoint);
             return;
         }
 
-        auto statusPayload = nlohmann::json::parse(result->body, nullptr, false);
+        auto statusPayload = nlohmann::json::parse(result.body, nullptr, false);
         if (statusPayload.is_discarded()) {
             markFailure("Status endpoint returned non-JSON payload.", &endpoint);
             return;
@@ -1444,8 +1637,10 @@ namespace NMC::Server {
         agent.lastSeenEpochMs = std::max(agent.lastSeenEpochMs, nowMs);
         agent.stale = false;
         agent.linkState = agent.status == "healthy" ? "healthy" : "degraded";
-        agent.statusAddr = endpoint.normalized;
-        agent.linkSecurity = deriveLinkSecurity(agent.signaturePresent, &endpoint, traceyTlsVerify);
+        if (agent.statusAddr.empty() || agent.statusAddr == statusAddr) {
+            agent.statusAddr = endpoint.normalized;
+        }
+        agent.linkSecurity = deriveLinkSecurity(agent.signatureVerified, &endpoint, traceyTlsVerify);
         agent.lastError.clear();
 
         if (agent.metrics.is_null() || !agent.metrics.is_object()) {
@@ -1475,12 +1670,29 @@ namespace NMC::Server {
                 continue;
             }
 
+            auto peerIt = traceyAgents.find(hint.agentId);
+            if (peerIt == traceyAgents.end() && traceyAgents.size() >= traceyMaxAgents) {
+                traceyDiscoveryRejectedCapacity.fetch_add(1);
+                continue;
+            }
             auto& peer = traceyAgents[hint.agentId];
+            // A hint never replaces a trusted address. It inherits trust from
+            // the agent that reported it: Tracey only lists peers whose own
+            // gossip signatures verified, so a hint from a trusted agent is
+            // as good as that agent's word, and a hint from an untrusted one
+            // is display-only.
+            if (peer.statusAddrTrusted && peer.statusAddr != hintedEndpoint.normalized) {
+                continue;
+            }
             const bool wasNewPeer = peer.agentId.empty();
             const std::string previousPeerStatusAddr = peer.statusAddr;
             peer.agentId = hint.agentId;
             peer.source = mergeTraceySource(peer.source, hint.source);
-            peer.statusAddr = hintedEndpoint.normalized;
+            if (!peer.statusAddrTrusted) {
+                peer.statusAddr = hintedEndpoint.normalized;
+                peer.statusAddrTrusted = statusAddrTrusted;
+                peer.statusAddrOrigin = statusAddrTrusted ? "peer-hint-trusted" : "peer-hint-unverified";
+            }
             peer.statusReachable = true;
             peer.lastSeenEpochMs = std::max(peer.lastSeenEpochMs, nowMs);
             peer.stale = false;
@@ -1491,7 +1703,7 @@ namespace NMC::Server {
             if (peer.linkState.empty() || peer.linkState == "offline" || peer.linkState == "announcement-only") {
                 peer.linkState = "discovered";
             }
-            peer.linkSecurity = deriveLinkSecurity(peer.signaturePresent, &hintedEndpoint, traceyTlsVerify);
+            peer.linkSecurity = deriveLinkSecurity(peer.signatureVerified, &hintedEndpoint, traceyTlsVerify);
             if (peer.lastError == "Status endpoint is invalid or disallowed by policy.") {
                 peer.lastError.clear();
             }
@@ -1637,18 +1849,28 @@ namespace NMC::Server {
             agent.statusReachable = true;
             agent.lastError.clear();
 
-            if (hasEndpoint && endpointAllowed) {
+            // A heartbeat is an authenticated call (tracey:use), so the
+            // address it reports is trusted. With authentication disabled it
+            // is anonymous and therefore must not replace a trusted address
+            // or become trusted itself.
+            const bool heartbeatTrusted = authRequired;
+            const bool mayChangeStatusAddr = heartbeatTrusted || !agent.statusAddrTrusted;
+            if (hasEndpoint && endpointAllowed && mayChangeStatusAddr) {
                 agent.statusAddr = endpoint.normalized;
+                agent.statusAddrTrusted = heartbeatTrusted;
+                agent.statusAddrOrigin = heartbeatTrusted ? "heartbeat" : "heartbeat-unauthenticated";
                 agent.nextQueryEpochMs = nowMs;
                 agent.linkState = "healthy";
-                agent.linkSecurity = deriveLinkSecurity(agent.signaturePresent, &endpoint, traceyTlsVerify);
+                agent.linkSecurity = deriveLinkSecurity(agent.signatureVerified, &endpoint, traceyTlsVerify);
+            } else if (hasEndpoint && endpointAllowed) {
+                agent.lastError = "Unauthenticated heartbeat tried to change a trusted status address.";
             } else if (!rawStatusAddr.empty()) {
                 agent.lastError = "Heartbeat provided invalid or disallowed status_addr.";
                 agent.linkState = "degraded";
-                agent.linkSecurity = deriveLinkSecurity(agent.signaturePresent, nullptr, traceyTlsVerify);
+                agent.linkSecurity = deriveLinkSecurity(agent.signatureVerified, nullptr, traceyTlsVerify);
             } else if (agent.linkState.empty()) {
                 agent.linkState = "heartbeat-only";
-                agent.linkSecurity = deriveLinkSecurity(agent.signaturePresent, nullptr, traceyTlsVerify);
+                agent.linkSecurity = deriveLinkSecurity(agent.signatureVerified, nullptr, traceyTlsVerify);
             }
 
             const std::string currentStatus = normalizeTraceyStatus(agent.status);
@@ -2070,7 +2292,7 @@ namespace NMC::Server {
             if (agent.linkSecurity.find("tls-verified") != std::string::npos) {
                 secureLinks++;
             }
-            if (agent.signaturePresent) {
+            if (agent.signatureVerified) {
                 signedAnnouncements++;
             }
 
@@ -2168,6 +2390,9 @@ namespace NMC::Server {
                     {"query_failures", agent.queryFailures},
                     {"status_reachable", agent.statusReachable},
                     {"signature_present", agent.signaturePresent},
+                    {"signature_verified", agent.signatureVerified},
+                    {"status_addr_trusted", agent.statusAddrTrusted},
+                    {"status_addr_origin", agent.statusAddrOrigin},
                     {"is_coordinator", agent.coordinator},
                     {"coordinator_epoch", agent.coordinatorEpoch},
                     {"score", agent.score},
@@ -2327,7 +2552,20 @@ namespace NMC::Server {
                         {"status_max_backoff_ms", traceyStatusMaxBackoffMs},
                         {"allow_public_addr", traceyAllowPublicAddr},
                         {"tls_verify", traceyTlsVerify},
-                        {"require_signature", traceyRequireSignature}
+                        {"require_signature", traceyRequireSignature},
+                        {"listener_active", traceyDiscoveryEnabled && traceyDiscoveryInactiveReason.empty()},
+                        {"inactive_reason", traceyDiscoveryInactiveReason},
+                        {"trusted_key_count", traceyDiscoveryKeyring.size()},
+                        {"status_bearer_configured", !traceyStatusBearerToken.empty()},
+                        {"status_bearer_cidrs", traceyStatusBearerCidrs.describe()},
+                        {"max_agents", traceyMaxAgents},
+                        {"status_max_body_bytes", traceyStatusMaxBodyBytes},
+                        {"rejected", {
+                                {"signature", traceyDiscoveryRejectedSignature.load()},
+                                {"malformed", traceyDiscoveryRejectedMalformed.load()},
+                                {"replay_or_skew", traceyDiscoveryRejectedReplay.load()},
+                                {"capacity", traceyDiscoveryRejectedCapacity.load()}
+                        }}
                 }},
                 {"stale_after_seconds", traceyStaleAfterSeconds},
                 {"agents", agents}
@@ -3887,6 +4125,7 @@ namespace NMC::Server {
         }
 
         std::string statusAddr;
+        bool statusAddrTrusted = false;
         {
             std::lock_guard<std::mutex> lock(dataMutex);
             auto it = traceyAgents.find(agentId);
@@ -3894,6 +4133,7 @@ namespace NMC::Server {
                 return sendErrorResponse(res, 404, "Tracey agent '" + agentId + "' not found.");
             }
             statusAddr = trim(it->second.statusAddr);
+            statusAddrTrusted = it->second.statusAddrTrusted;
         }
 
         if (statusAddr.empty()) {
@@ -3908,44 +4148,31 @@ namespace NMC::Server {
             return sendErrorResponse(res, 403, "Tracey status endpoint is outside allowed network ranges.");
         }
 
+        // Control changes agent behaviour, so it is only sent to addresses
+        // from a verified source (NMC-G02), never to an unverified one.
+        if (!statusAddrTrusted) {
+            return sendErrorResponse(res, 409,
+                                     "Tracey agent's status endpoint is not from a verified source; "
+                                     "control requests are only sent to verified agents.");
+        }
         const std::string controlPath = buildTraceyPath(endpoint, "/control/tracey_guard");
-        const int timeoutSec = static_cast<int>(std::max<int64_t>(1, (traceyStatusTimeoutMs + 999) / 1000));
-        httplib::Headers headers{
-                {"Accept", "application/json"},
-                {"Content-Type", "application/json"}
-        };
-        if (!traceyStatusBearerToken.empty()) {
-            headers.emplace("Authorization", "Bearer " + traceyStatusBearerToken);
+        const TraceyHttpResult result = sendTraceyAgentRequest(
+                endpoint.normalized,
+                "POST",
+                controlPath,
+                httplib::Headers{{"Accept", "application/json"}, {"Content-Type", "application/json"}},
+                requestPayload.dump(),
+                statusAddrTrusted
+        );
+
+        if (!result.transportOk) {
+            return sendErrorResponse(res, 502, "Control request failed: " + result.error);
         }
 
-        httplib::Result result;
-        if (endpoint.https) {
-#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
-            httplib::SSLClient client(endpoint.host, endpoint.port);
-            client.enable_server_certificate_verification(traceyTlsVerify);
-            client.set_connection_timeout(timeoutSec);
-            client.set_read_timeout(timeoutSec);
-            client.set_write_timeout(timeoutSec);
-            result = client.Post(controlPath.c_str(), headers, requestPayload.dump(), "application/json");
-#else
-            return sendErrorResponse(res, 503, "HTTPS control unavailable: httplib built without OpenSSL support.");
-#endif
-        } else {
-            httplib::Client client(endpoint.host, endpoint.port);
-            client.set_connection_timeout(timeoutSec);
-            client.set_read_timeout(timeoutSec);
-            client.set_write_timeout(timeoutSec);
-            result = client.Post(controlPath.c_str(), headers, requestPayload.dump(), "application/json");
-        }
-
-        if (!result) {
-            return sendErrorResponse(res, 502, "Control request failed: " + httplib::to_string(result.error()));
-        }
-
-        nlohmann::json upstreamPayload = nlohmann::json::parse(result->body, nullptr, false);
+        nlohmann::json upstreamPayload = nlohmann::json::parse(result.body, nullptr, false);
         if (upstreamPayload.is_discarded()) {
             upstreamPayload = nlohmann::json::object({
-                    {"raw_body", result->body}
+                    {"raw_body", result.body}
             });
         }
 
@@ -3959,17 +4186,17 @@ namespace NMC::Server {
                     {"requested_at_ms", nowEpochMs()},
                     {"request", requestPayload},
                     {"response", upstreamPayload},
-                    {"http_status", result->status}
+                    {"http_status", result.status}
             };
             appendTraceyAgentLogLocked(
                     agentId,
                     nowEpochMs(),
-                    (result->status >= 200 && result->status < 300) ? "info" : "warn",
+                    (result.status >= 200 && result.status < 300) ? "info" : "warn",
                     "tracey_guard_control",
                     "TraceyGuard control request completed.",
                     {
                             {"status_addr", endpoint.normalized},
-                            {"http_status", result->status},
+                            {"http_status", result.status},
                             {"control_path", controlPath}
                     }
             );
@@ -3977,14 +4204,15 @@ namespace NMC::Server {
         }
 
         Models::CloudResponse apiResponse;
-        apiResponse.success = result->status >= 200 && result->status < 300;
+        apiResponse.success = result.status >= 200 && result.status < 300;
         apiResponse.message = apiResponse.success
                               ? "Tracey control applied."
                               : "Tracey control request failed upstream.";
         apiResponse.data = {
                 {"agent_id", agentId},
                 {"status_addr", endpoint.normalized},
-                {"upstream_status", result->status},
+                {"upstream_status", result.status},
+                {"credential_attached", result.credentialAttached},
                 {"request", requestPayload},
                 {"upstream", upstreamPayload}
         };
@@ -4001,6 +4229,7 @@ namespace NMC::Server {
         }
 
         std::string statusAddr;
+        bool statusAddrTrusted = false;
         {
             std::lock_guard<std::mutex> lock(dataMutex);
             auto it = traceyAgents.find(agentId);
@@ -4008,6 +4237,7 @@ namespace NMC::Server {
                 return sendErrorResponse(res, 404, "Tracey agent '" + agentId + "' not found.");
             }
             statusAddr = trim(it->second.statusAddr);
+            statusAddrTrusted = it->second.statusAddrTrusted;
         }
 
         if (statusAddr.empty()) {
@@ -4023,40 +4253,23 @@ namespace NMC::Server {
         }
 
         const std::string deepDivePath = buildTraceyPath(endpoint, "/tracey_guard/deepdive");
-        const int timeoutSec = static_cast<int>(std::max<int64_t>(1, (traceyStatusTimeoutMs + 999) / 1000));
-        httplib::Headers headers{{"Accept", "application/json"}};
-        if (!traceyStatusBearerToken.empty()) {
-            headers.emplace("Authorization", "Bearer " + traceyStatusBearerToken);
+        const TraceyHttpResult result = sendTraceyAgentRequest(
+                endpoint.normalized,
+                "GET",
+                deepDivePath,
+                httplib::Headers{{"Accept", "application/json"}},
+                "",
+                statusAddrTrusted
+        );
+
+        if (!result.transportOk) {
+            return sendErrorResponse(res, 502, "Deep-dive request failed: " + result.error);
+        }
+        if (result.status < 200 || result.status >= 300) {
+            return sendErrorResponse(res, 502, "Deep-dive endpoint returned HTTP " + std::to_string(result.status) + ".");
         }
 
-        httplib::Result result;
-        if (endpoint.https) {
-#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
-            httplib::SSLClient client(endpoint.host, endpoint.port);
-            client.enable_server_certificate_verification(traceyTlsVerify);
-            client.set_connection_timeout(timeoutSec);
-            client.set_read_timeout(timeoutSec);
-            client.set_write_timeout(timeoutSec);
-            result = client.Get(deepDivePath.c_str(), headers);
-#else
-            return sendErrorResponse(res, 503, "HTTPS deep-dive unavailable: httplib built without OpenSSL support.");
-#endif
-        } else {
-            httplib::Client client(endpoint.host, endpoint.port);
-            client.set_connection_timeout(timeoutSec);
-            client.set_read_timeout(timeoutSec);
-            client.set_write_timeout(timeoutSec);
-            result = client.Get(deepDivePath.c_str(), headers);
-        }
-
-        if (!result) {
-            return sendErrorResponse(res, 502, "Deep-dive request failed: " + httplib::to_string(result.error()));
-        }
-        if (result->status < 200 || result->status >= 300) {
-            return sendErrorResponse(res, 502, "Deep-dive endpoint returned HTTP " + std::to_string(result->status) + ".");
-        }
-
-        nlohmann::json upstreamPayload = nlohmann::json::parse(result->body, nullptr, false);
+        nlohmann::json upstreamPayload = nlohmann::json::parse(result.body, nullptr, false);
         if (upstreamPayload.is_discarded()) {
             return sendErrorResponse(res, 502, "Deep-dive endpoint returned non-JSON payload.");
         }
@@ -4088,6 +4301,7 @@ namespace NMC::Server {
         apiResponse.data = {
                 {"agent_id", agentId},
                 {"status_addr", endpoint.normalized},
+                {"credential_attached", result.credentialAttached},
                 {"deepdive", upstreamPayload}
         };
         sendJsonResponse(res, apiResponse);

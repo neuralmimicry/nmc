@@ -123,7 +123,10 @@ ansible-playbook -i "localhost," -c local ansible/deploy.yml -K \
 - `nmc_tracey_status_public_addr`
 - `nmc_tracey_discovery_bind_addr`
 - `nmc_tracey_discovery_broadcast_addr`
-- `nmc_tracey_discovery_shared_key`
+- `nmc_tracey_discovery_shared_key` (dedicated fleet key; must not be the admin token)
+- `nmc_tracey_discovery_trusted_keys` (keys Continuum accepts for signed discovery announcements; defaults to the sidecar key, the development key is never trusted)
+- `nmc_tracey_status_bearer_token` (Continuum's service-account token for Tracey status endpoints; must not be the admin token)
+- `nmc_tracey_status_bearer_cidrs` (destinations allowed to receive that token; default loopback only)
 - `nmc_tracey_config_path`
 - `nmc_tracey_state_dir`
 - `nmc_tracey_cve_root`

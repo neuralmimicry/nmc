@@ -4,7 +4,7 @@ if(NOT NMC_VERSION_FILE)
     set(NMC_VERSION_FILE "0.0.3")
 endif()
 string(STRIP "${NMC_VERSION_FILE}" NMC_VERSION_DEFAULT)
-project(nmc_server VERSION ${NMC_VERSION_DEFAULT} LANGUAGES CXX)
+project(nmc_server VERSION ${NMC_VERSION_DEFAULT} LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED True)
@@ -70,6 +70,37 @@ FetchContent_Declare(
         -DZSTD_INCLUDE_DIR=${ZSTD_INSTALL_DIR}/include
 )
 FetchContent_MakeAvailable(httplib)
+
+# --- Fetch BLAKE3 (reference C implementation) ---
+# Tracey signs UDP discovery announcements with keyed BLAKE3
+# (tracey/src/discovery.rs); Continuum verifies them with the upstream C
+# implementation instead of hand-written crypto. Only the portable sources
+# are compiled: discovery datagrams are a few KiB, so SIMD dispatch would add
+# assembler and per-architecture build requirements for no measurable gain.
+# SOURCE_SUBDIR points at a directory without a CMakeLists.txt so that
+# FetchContent only downloads the sources and does not pull in BLAKE3's own
+# CMake project (CTest, install rules, assembler language).
+FetchContent_Declare(
+        blake3
+        GIT_REPOSITORY https://github.com/BLAKE3-team/BLAKE3.git
+        GIT_TAG        1.8.3
+        SOURCE_SUBDIR  nmc-sources-only
+)
+FetchContent_MakeAvailable(blake3)
+add_library(nmc_blake3 STATIC
+        ${blake3_SOURCE_DIR}/c/blake3.c
+        ${blake3_SOURCE_DIR}/c/blake3_dispatch.c
+        ${blake3_SOURCE_DIR}/c/blake3_portable.c
+)
+target_include_directories(nmc_blake3 PUBLIC ${blake3_SOURCE_DIR}/c)
+target_compile_definitions(nmc_blake3 PRIVATE
+        BLAKE3_NO_SSE2
+        BLAKE3_NO_SSE41
+        BLAKE3_NO_AVX2
+        BLAKE3_NO_AVX512
+        BLAKE3_USE_NEON=0
+)
+set_target_properties(nmc_blake3 PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
 
 # --- Find OpenSSL (typically system-wide) ---
 # httplib already depends on OpenSSL, so this should already be present.
@@ -194,6 +225,8 @@ set(NMC_SERVER_SOURCES
         src/Core/ServerStateStore.cpp
         src/Core/TraceyCVEIntel.cpp
         src/Core/TraceyStateStore.cpp
+        src/Core/TraceyDiscoveryAuth.cpp
+        src/Core/NetSecurity.cpp
         src/Core/VersionCheck.cpp
         src/Core/Utils.cpp
 )
@@ -226,6 +259,7 @@ target_link_libraries(nmc_server PRIVATE
         OpenSSL::SSL
         OpenSSL::Crypto
         spdlog::spdlog_header_only
+        nmc_blake3
         yaml
         # Link against Zstandard via the imported target
         ${ZSTD_LIBRARIES}
@@ -244,6 +278,24 @@ if (PkgConfig_FOUND)
     endif()
 endif()
 target_compile_definitions(nmc_server PRIVATE NMC_SERVER_VERSION="${NMC_SERVER_VERSION}")
+
+# --- Unit tests ---
+# Small, dependency-light unit tests run by scripts/preflight.sh. They compile
+# the same sources as the server so a security check cannot drift from the
+# code it tests.
+option(NMC_SERVER_BUILD_TESTS "Build nmc_server unit tests" ON)
+if (NMC_SERVER_BUILD_TESTS)
+    find_package(Threads REQUIRED)
+    add_executable(nmc_tracey_discovery_auth_test
+            ${CMAKE_SOURCE_DIR}/../tests/unit/tracey_discovery_auth_test.cpp
+            src/Core/TraceyDiscoveryAuth.cpp
+            src/Core/NetSecurity.cpp
+    )
+    target_link_libraries(nmc_tracey_discovery_auth_test PRIVATE nlohmann_json::nlohmann_json nmc_blake3 Threads::Threads)
+    if (CMAKE_CXX_COMPILER_ID MATCHES "(GNU|Clang)")
+        target_compile_options(nmc_tracey_discovery_auth_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+endif()
 
 # Add compiler warnings for best practices
 if (CMAKE_CXX_COMPILER_ID MATCHES "(GNU|Clang)")

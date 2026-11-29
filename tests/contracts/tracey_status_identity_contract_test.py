@@ -33,6 +33,7 @@ def main() -> int:
     try:
         source = RUNTIME_SOURCE.read_text(encoding="utf-8")
         poll = function_body(source, "void APIRoutes::pollTraceyStatus(")
+        transport = function_body(source, "APIRoutes::TraceyHttpResult APIRoutes::sendTraceyAgentRequest(")
     except (OSError, ValueError) as exc:
         print(f"[tracey-status-identity-contract] {exc}", file=sys.stderr)
         return 1
@@ -40,8 +41,19 @@ def main() -> int:
     failures: list[str] = []
     if '{"X-Tracey-Proxy-Hop", "1"}' not in poll:
         failures.append("status polling must request the local snapshot past Tracey's follower proxy")
-    if poll.count("client.Get(statusPath.c_str(), headers)") != 2:
-        failures.append("both HTTP and HTTPS polling paths must send the status request headers")
+    if "sendTraceyAgentRequest(" not in poll or "statusPath," not in poll:
+        failures.append("status polling must go through the shared bounded Tracey transport")
+    if transport.count("execute(client)") != 2 or "httplib::SSLClient client" not in transport:
+        failures.append("both HTTP and HTTPS paths must send the same request headers")
+    # NMC-G02: the bearer token is attached only for a trusted address whose
+    # resolved addresses are all inside the bearer allowlist.
+    bearer = transport.find('"Bearer " + traceyStatusBearerToken')
+    trusted_guard = transport.find("!statusAddrTrusted")
+    pin_guard = transport.find("NetSecurity::pinToAllowlist(")
+    if bearer < 0 or trusted_guard < 0 or pin_guard < 0 or not (trusted_guard < pin_guard < bearer):
+        failures.append("the status bearer must only be attached after the trust and CIDR checks")
+    if source.count('"Bearer " + traceyStatusBearerToken') != 1:
+        failures.append("the status bearer must only be attached by sendTraceyAgentRequest")
     if "responseAgentId.empty()" not in poll:
         failures.append("status polling must reject a response without an agent identity")
     if "responseAgentId != agentId" not in poll:

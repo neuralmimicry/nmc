@@ -121,8 +121,62 @@ The server applies extra controls around Tracey status and control-plane communi
 - optional discovery disable via `NMC_TRACEY_DISCOVERY_ENABLED`
 - local/private address enforcement unless `NMC_TRACEY_ALLOW_PUBLIC_ADDR=true`
 - optional TLS verification control via `NMC_TRACEY_TLS_VERIFY`
-- optional signature requirement via `NMC_TRACEY_REQUIRE_SIGNATURE`
-- optional dedicated bearer token for Tracey status polling via `NMC_TRACEY_STATUS_BEARER_TOKEN`; in shared Customers-backed auth deployments this should be Continuum's own service-account bearer token
+- optional dedicated bearer token for Tracey status polling via `NMC_TRACEY_STATUS_BEARER_TOKEN`; in shared Customers-backed auth deployments this should be Continuum's own service-account bearer token, never the static admin token
+
+#### Discovery announcement verification
+
+Continuum listens for Tracey discovery announcements on UDP
+`NMC_TRACEY_DISCOVERY_PORT` (default 47991). Each announcement must carry the
+keyed BLAKE3 signature that Tracey's gossip uses (`tracey/src/discovery.rs`):
+the key is `BLAKE3(discovery.shared_key)` and the MAC covers agent ID,
+version, timestamp, announce and status addresses, capabilities, coordinator
+role and the digests of the nested ban, fault and probe advertisements.
+Continuum recomputes the MAC from the raw datagram with the upstream BLAKE3 C
+implementation and compares it in constant time against every configured key.
+
+- `NMC_TRACEY_DISCOVERY_SHARED_KEYS`: comma-separated trusted keys (the same
+  value as Tracey's `discovery.shared_key`). Several keys can be listed during
+  a rotation. `NMC_TRACEY_DISCOVERY_SHARED_KEY` (one key) and
+  `NMC_TRACEY_DISCOVERY_SHARED_KEY_FILE` (one key per line, `#` comments) are
+  also read. Use a dedicated key, never the admin token.
+- `NMC_TRACEY_REQUIRE_SIGNATURE` defaults to `true`. With no trusted key
+  configured, the UDP listener is not bound at all; status polling of agents
+  registered by heartbeat or provisioning continues. Setting it to `false`
+  with no keys accepts unsigned announcements for display only.
+- Refused datagrams (malformed, bad signature, replayed, too far in the
+  future, over capacity) are counted in `GET /tracey/agents` under
+  `data.discovery.rejected` and logged at most once every 10 s.
+- Only signed fields are kept. Unsigned keys in the datagram (aliases such as
+  `statusAddr`, Slurm snapshots, extra capability keys) are discarded, and
+  duplicate top-level keys are refused.
+- Verified timestamps must increase per agent, so a captured announcement
+  cannot be replayed. Announcements more than 30 s in the future or older than
+  `NMC_TRACEY_DISCOVERY_MAX_AGE_MS` are dropped.
+- `NMC_TRACEY_MAX_AGENTS` (default 2048) caps how many agents discovery and
+  peer hints may create.
+
+#### Where the status bearer token may go
+
+Each agent records whether its status address is trusted and where it came
+from (`status_addr_trusted`, `status_addr_origin`). Trusted sources are a
+verified announcement, an authenticated heartbeat, operator provisioning or
+the bootstrap sidecar configuration, and peer hints reported by an already
+trusted agent. An untrusted source can never replace a trusted address.
+
+`NMC_TRACEY_STATUS_BEARER_TOKEN` is attached to a status poll or deep-dive
+only when all of these hold:
+1. the agent's status address is trusted;
+2. every address the host resolves to lies inside
+   `NMC_TRACEY_STATUS_BEARER_CIDRS` (default `127.0.0.0/8,::1/128`, the local
+   sidecar only; list the fleet subnets explicitly, for example
+   `127.0.0.0/8,::1/128,192.168.1.0/24`);
+3. the connection is made to the address that was checked, so DNS cannot be
+   rebound between the check and the connect.
+
+Requests that fail any condition are still sent, without the token, so
+unprotected status endpoints keep working. TraceyGuard control requests are
+refused outright for an untrusted address. Responses are capped at
+`NMC_TRACEY_STATUS_MAX_BODY_BYTES` (default 1 MiB).
 
 ### 2.7 Local command execution safety
 
@@ -193,7 +247,11 @@ These controls are still required in deployment:
 - `NMC_TRACEY_DISCOVERY_ENABLED`
 - `NMC_TRACEY_ALLOW_PUBLIC_ADDR`
 - `NMC_TRACEY_TLS_VERIFY`
-- `NMC_TRACEY_REQUIRE_SIGNATURE`
+- `NMC_TRACEY_REQUIRE_SIGNATURE` (default `true`)
+- `NMC_TRACEY_DISCOVERY_SHARED_KEYS`, `NMC_TRACEY_DISCOVERY_SHARED_KEY`, `NMC_TRACEY_DISCOVERY_SHARED_KEY_FILE`
+- `NMC_TRACEY_STATUS_BEARER_CIDRS` (default `127.0.0.0/8,::1/128`)
+- `NMC_TRACEY_MAX_AGENTS` (default 2048)
+- `NMC_TRACEY_STATUS_MAX_BODY_BYTES` (default 1048576)
 - `NMC_TRACEY_REQUIREMENT_GRACE_SECONDS`
 - `NMC_TRACEY_DISCOVERY_BIND_ADDR`
 - `NMC_TRACEY_DISCOVERY_PORT`

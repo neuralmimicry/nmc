@@ -162,7 +162,7 @@ Server-side advanced workflow:
 1. `tracey control` submits a JSON control payload or `action`/`reason` fields.
 2. `tracey deepdive` requests detailed diagnostics from the selected agent.
 3. The server validates agent endpoints before proxying status, control, or deep-dive requests.
-4. Tracey networking can be hardened with settings such as `NMC_TRACEY_ALLOW_PUBLIC_ADDR`, `NMC_TRACEY_TLS_VERIFY`, and `NMC_TRACEY_REQUIRE_SIGNATURE`.
+4. Tracey networking can be hardened with settings such as `NMC_TRACEY_ALLOW_PUBLIC_ADDR` and `NMC_TRACEY_TLS_VERIFY`. Discovery announcements must be signed with a key in `NMC_TRACEY_DISCOVERY_SHARED_KEYS`, and the status bearer token only goes to trusted addresses inside `NMC_TRACEY_STATUS_BEARER_CIDRS` (see `docs/SECURITY.md` section 2.6).
 
 ### 6.5 Managed-resource tracking
 
