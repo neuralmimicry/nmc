@@ -128,10 +128,31 @@ package does not create credentials, enable workload recovery or start mutations
 Node.js 18 or newer, matching nmc-client and util-linux are package dependencies.
 
 Warm restart is independent of Conductor health and Deployment Pod placement.
-Only explicitly commissioned hosts are eligible. It requires a well-formed expired
-NodeLease queried directly for the named node, a NotReady node, independent TCP
-timeout, exact pinned controller endpoint/MAC, power-on/fault preflight and every
-registered upstream dependency healthy. The authenticated liveness-only node API
+Only explicitly commissioned hosts are eligible. Each host needs two independent
+liveness signals that have both failed, plus an exact pinned controller
+endpoint/MAC, power-on/fault preflight and every registered upstream dependency
+healthy:
+
+- **Kubernetes nodes:** a well-formed expired NodeLease queried directly for the
+  named node, a NotReady node, and an independent TCP timeout.
+- **Native hosts** (not Kubernetes nodes, for example the Slurm and model hosts):
+  the host's own Tracey agent, which Continuum polls directly. It must be stale
+  and unreachable, last seen longer ago than both the outage window and the fleet
+  staleness bound, and still being polled within the last two minutes. An
+  independent TCP timeout is also required.
+
+BMC diagnostics are read only for a host that does not answer TCP, so a large
+commissioned estate adds no ipmitool load while it is healthy.
+
+Each host keeps its own failure streak. A proven-down sample extends it. Positive
+live evidence (TCP answering, a Ready node or renewing Lease, a healthy Tracey
+agent) or an inventory identity change ends it. An inconclusive sample, such as a
+timed-out API read, a busy BMC or a stale fleet view, neither counts nor ends the
+streak, for up to `evidence_gap_seconds` (default 600) after the last proven
+sample. Previously one failed read in any tick restarted the count. On
+2026-11-29 qc05 hung at 09:05 but was restarted only at 18:22: during the outage no
+run of proven samples was longer than four ticks. An inconclusive final preflight
+retries on the next tick and never acts. The authenticated liveness-only node API
 uses its own Kubernetes client with a five-second deadline, skips the Metrics API
 and does not wait on the ordinary Kubernetes client's mutex. PostgreSQL persistence
 connections have bounded connection, socket, statement and lock timeouts.
@@ -168,8 +189,13 @@ PostgreSQL/NFS data integrity remain separate incident evidence.
 The SwarmHPC `continuum_host_recovery_site.yml` playbook preserves the owner's
 `continuum_host_recovery_authorized` setting and installs the observer scripts and
 units. `scripts/configure-recovery.mjs` requires root and explicit
-`NMC_ENABLE_HOST_RECOVERY=true`. It commissions qc01 and qc05 from the fresh private
-inventory and creates an owner-only authenticated local client profile without
+`NMC_ENABLE_HOST_RECOVERY=true`. It commissions the hosts in `NMC_RECOVERY_HOSTS`
+(default qc00-qc05, sm00 and sm01; SwarmHPC `continuum_host_recovery_hosts`) from
+the fresh private inventory. The hosts in `NMC_RECOVERY_KUBERNETES_NODES` (default
+qc01 and qc05) use NodeLease evidence and the rest use their Tracey agent
+`tracey-<host>`. Every host needs an IPMI controller that manages only it, with
+power actions enabled, plus registered services and registered dependencies. The
+BMC observer and SEL log guard cover the same controllers. The script creates an owner-only authenticated local client profile without
 putting credentials in arguments or output. The estate policy uses three failure
 samples spanning at least 120 seconds, an expired Lease at least 120 seconds old,
 a one-hour cooldown, at most two actions in 24 hours, and a 15-minute recovery

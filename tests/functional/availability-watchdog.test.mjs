@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {assess, allowedByHistory, Watchdog, Journal, unwrap, validateConfig, requestFor} from '../../scripts/availability-watchdog.mjs';
+import {assess, allowedByHistory, Watchdog, Journal, unwrap, validateConfig, requestFor, collect, recoveryHost, traceyAgent} from '../../scripts/availability-watchdog.mjs';
 import {BootJournal} from '../../scripts/host-boot-journal.mjs';
 const stamp = Date.now();
 const observed = value => ({value, observed_at_unix_ms: stamp});
@@ -89,14 +89,86 @@ test('journal compaction retains unresolved intents and the live cooldown window
   assert(fs.existsSync(p+'.1.gz'));
  } finally {fs.rmSync(dir,{recursive:true,force:true});}
 });
-test('stale/unknown responses reset streaks without mutation',async()=>{
+test('inconclusive evidence neither counts nor erases a host streak until the evidence gap expires',async()=>{
   const c=config(); const calls=[]; const j={records:[],append:r=>j.records.push(r)};
   const w=new Watchdog(c,j,async args=>calls.push(args),async()=>snapshot());
   assert.equal((await w.tick(stamp)).action,'observe');
   assert.equal((await w.tick(stamp+30000)).action,'observe');
-  assert.equal((await w.tick(stamp+120000)).action,'hold');
+  // The fixed snapshot is now stale: nothing is proven either way.
+  const held=await w.tick(stamp+120000);
+  assert.equal(held.action,'observe');assert.equal(held.evidence,'unavailable');assert.equal(held.samples,2);
   assert.equal(calls.length,0);
-  assert.equal(w.streak,null);
+  // Past the gap since the last proven sample, the streak ends.
+  assert.equal((await w.tick(stamp+30000+600001)).action,'hold');
+  assert.equal(w.hostStreaks.size,0);assert.equal(calls.length,0);
+});
+const refresh=(s,now)=>{const walk=v=>{if(v&&typeof v==='object')for(const k of Object.keys(v))if(k==='observed_at_unix_ms'||k==='generated_at_unix_ms')v[k]=now;else walk(v[k]);};walk(s);return s;};
+test('a hung host is restarted although every other read fails (the 29 Nov qc05 pattern)',async()=>{
+  // On 29 Nov qc05 was down from 09:05; one failed read per tick reset the
+  // streak (246 runs of proven samples, none longer than four ticks), and the
+  // restart came only at 18:22. With half of all collections inconclusive,
+  // about 35 s apart, the restart must now follow within minutes.
+  for(const seed of [1,7,42,99,2026]){
+    let now=stamp,x=seed;const rand=()=>((x=(x*1103515245+12345)%2147483648)/2147483648);
+    const c=config(),calls=[],j={records:[],append:r=>j.records.push(r)};
+    const collector=async()=>{const s=refresh(snapshot(),now);if(rand()<0.5)s.hosts[0].node.value=null;return s;};
+    const w=new Watchdog(c,j,async args=>{calls.push(args);return {ok:true};},collector,()=>now);
+    let ticks=0;for(;ticks<30&&!calls.length;ticks++){await w.tick();now+=35000;}
+    assert.equal(calls.length,1,`seed ${seed}`);assert.equal(calls[0][1],'action');assert(ticks<=20,`seed ${seed}: ${ticks} ticks`);
+  }
+});
+test('positive live evidence ends a host streak',async()=>{
+  let now=stamp,alive=false;const c=config(),j={records:[],append:r=>j.records.push(r)};
+  const collector=async()=>{const s=refresh(snapshot(),now);if(alive)s.hosts[0].network.state='healthy';return s;};
+  const w=new Watchdog(c,j,async()=>assert.fail('no action'),collector,()=>now);
+  await w.tick();now+=35000;await w.tick();now+=35000;alive=true;
+  assert.equal((await w.tick()).action,'hold');assert.equal(w.hostStreaks.size,0);
+});
+test('an inconclusive final preflight retries instead of cancelling',async()=>{
+  let now=stamp,n=0;const c=config(),calls=[],j={records:[],append:r=>j.records.push(r)};
+  const collector=async()=>{const s=refresh(snapshot(),now);if(++n===4)s.hosts[0].diagnostics.value=null;return s;};
+  const w=new Watchdog(c,j,async args=>{calls.push(args);return {ok:true};},collector,()=>now);
+  await w.tick();now+=60000;await w.tick();now+=60000;
+  const retry=await w.tick();assert.equal(retry.action,'hold');assert.match(retry.reason,/retrying/);assert.equal(calls.length,0);
+  now+=35000;assert.equal((await w.tick()).action,'warm_restart');assert.equal(calls.length,1);
+});
+function nativeConfig(){const c=config();c.hosts=[{device_id:'qc00',controller_id:'qc00-bmc',tracey_agent:'tracey-qc00',address:'192.168.1.60',port:22,controller_endpoint:'192.168.1.50',controller_mac:'70:e2:84:1b:2f:e2',dependencies:[{device_id:'swrack',address:'192.168.1.18',port:80}]}];return c;}
+function nativeSnapshot(){const s=snapshot();s.inventory.value.devices=[{id:'qc00',addresses:['192.168.1.60'],controller_id:'qc00-bmc',services:['Slurm node','aarnn-node'],affected_services:['Slurm node','aarnn-node'],depends_on:['swrack']},{id:'swrack',addresses:['192.168.1.18'],services:['switch'],depends_on:[]}];s.inventory.value.controllers=[{id:'qc00-bmc',protocol:'ipmi',endpoint:'192.168.1.50',mac_address:'70:e2:84:1b:2f:e2',manages:['qc00'],power_actions_enabled:true}];
+  s.hosts=[{id:'qc00',agent:{value:{agent_id:'tracey-qc00',status:'offline',stale:true,status_reachable:false,last_seen_epoch_ms:stamp-600000,last_query_epoch_ms:stamp-2000},observed_at_unix_ms:stamp,stale_after_seconds:90},network:evidence('unreachable'),diagnostics:observed({observed_at_unix_ms:stamp,chassis_status:'System Power : on\nMain Power Fault : false'}),dependencies:[{id:'swrack',...evidence('healthy')}]}];return s;}
+test('native hosts are recovered on Tracey and TCP evidence; a live agent or stale fleet view never authorizes',()=>{
+  const c=validateConfig(nativeConfig());
+  const d=assess(c,nativeSnapshot(),stamp);assert.equal(d.action,'warm_restart');assert.equal(d.key,'host/qc00');
+  const r=requestFor(d,'recovery-native',stamp);assert.match(r.preflight.host_recovery.target.reference,/Tracey agent tracey-qc00 offline/);assert.match(r.reason,/Tracey/);
+  for(const [mutate,state] of [[s=>{s.hosts[0].agent.value.status='healthy';s.hosts[0].agent.value.stale=false;},'healthy'],[s=>s.hosts[0].network.state='reachable','healthy'],[s=>s.hosts[0].agent.observed_at_unix_ms=stamp-60001,'unknown'],[s=>s.hosts[0].agent.value=null,'unknown'],[s=>s.hosts[0].agent.value.last_seen_epoch_ms=stamp-60000,'unknown'],[s=>s.hosts[0].agent.value.last_seen_epoch_ms=0,'unknown'],[s=>s.hosts[0].agent.value.last_query_epoch_ms=stamp-180000,'unknown'],[s=>s.hosts[0].agent.value.status_reachable=true,'unknown'],[s=>s.hosts[0].dependencies[0].state='unreachable','unknown'],[s=>s.hosts[0].diagnostics.value=null,'unknown']]){
+    const s=nativeSnapshot();mutate(s);const a=assess(c,s,stamp);assert.equal(a.action,'hold');assert.equal(a.states.qc00.state,state,a.states.qc00.reason);
+  }
+});
+test('two hosts down at once both accumulate their own streaks',async()=>{
+  let now=stamp;const c=config(),n=nativeConfig();c.hosts.push(n.hosts[0]);const calls=[],j={records:[],append:r=>j.records.push(r)};
+  const collector=async()=>{const s=snapshot(),x=nativeSnapshot();s.inventory.value.devices.push(...x.inventory.value.devices);s.inventory.value.controllers.push(...x.inventory.value.controllers);s.hosts.push(...x.hosts);x.hosts[0].agent.value.last_seen_epoch_ms=stamp-600000;return refresh(s,now);};
+  const w=new Watchdog(c,j,async args=>{calls.push(args);return {ok:true};},collector,()=>now);
+  await w.tick();now+=60000;await w.tick();assert.equal(w.hostStreaks.get('host/qc01').samples,2);assert.equal(w.hostStreaks.get('host/qc00').samples,2);
+});
+test('collection shares one Tracey read and skips BMC diagnostics for hosts that answer TCP',async()=>{
+  const c=config(),n=nativeConfig();c.hosts.push(n.hosts[0],{...n.hosts[0],device_id:'qc02',controller_id:'qc02-bmc',tracey_agent:'tracey-qc02',address:'192.168.1.62'});
+  const calls=[];const api=async args=>{calls.push(args.slice(0,2).join(' '));if(args[0]==='tracey')return {stale_after_seconds:90,agents:[{agent_id:'tracey-qc00',status:'offline'},{agent_id:'tracey-qc02',status:'healthy'}]};return {};};
+  const probe=async(address)=>({state:address==='192.168.1.60'?'unreachable':'healthy',observed_at_unix_ms:Date.now(),reference:address});
+  const s=await collect(validateConfig(c),api,probe);
+  assert.equal(calls.filter(x=>x==='tracey agents').length,1);
+  assert.deepEqual(calls.filter(x=>x==='device diagnostics').length,1);
+  assert.equal(s.hosts.find(h=>h.id==='qc02').agent.value.status,'healthy');assert.equal(s.hosts.find(h=>h.id==='qc02').diagnostics.skipped,'host answers TCP');
+  assert.equal(s.hosts.find(h=>h.id==='qc01').node.value!==undefined,true);
+  assert.equal(traceyAgent({value:{agents:[]},observed_at_unix_ms:1},'tracey-x').value,null);
+});
+test('commissioning builds Kubernetes and native hosts from the verified inventory only',()=>{
+  const inv=nativeSnapshot().inventory.value;
+  assert.deepEqual(recoveryHost(inv,'qc00',false),{device_id:'qc00',controller_id:'qc00-bmc',tracey_agent:'tracey-qc00',address:'192.168.1.60',port:22,controller_endpoint:'192.168.1.50',controller_mac:'70:e2:84:1b:2f:e2',dependencies:[{device_id:'swrack',address:'192.168.1.18',port:80}]});
+  assert.equal(recoveryHost(inv,'qc00',true).node,'qc00');
+  inv.devices[0].depends_on=[];assert.throws(()=>recoveryHost(inv,'qc00',false),/dependencies/);
+  inv.devices[0].depends_on=['swrack'];inv.controllers[0].power_actions_enabled=undefined;assert.throws(()=>recoveryHost(inv,'qc00',false),/IPMI/);
+  assert.throws(()=>validateConfig({...nativeConfig(),hosts:[{...nativeConfig().hosts[0],node:'qc00'}]}),/Exactly one/);
+  assert.throws(()=>validateConfig({...nativeConfig(),hosts:[{...nativeConfig().hosts[0],tracey_agent:undefined}]}),/Exactly one/);
+  assert.throws(()=>validateConfig({...config(),evidence_gap_seconds:30}),/evidence_gap/);
 });
 test('disabled policy and incomplete config never open mutation authority',()=>{
   assert.throws(()=>validateConfig({...config(),outage_seconds:0}));
