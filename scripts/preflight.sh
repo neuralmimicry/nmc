@@ -125,6 +125,9 @@ run cmake -S nmc_server -B "$SERVER_BUILD_DIR" \
 log "building server"
 run cmake --build "$SERVER_BUILD_DIR" --config Release --parallel "$BUILD_JOBS"
 
+log "running HTTP worker-pool starvation regression test"
+run env NMC_SERVER_BIN="$SERVER_BIN" python3 tests/functional/server_concurrency_test.py
+
 log "verifying signed artifact transport through a real HTTP fixture"
 ARTIFACT_TEST_DIR=$(mktemp -d)
 trap 'rm -rf -- "$ARTIFACT_TEST_DIR"' EXIT

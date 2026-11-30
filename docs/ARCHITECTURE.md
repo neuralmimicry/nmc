@@ -107,6 +107,63 @@ Primary modules:
 3. The route handler validates payload and path parameters.
 4. The handler returns the common envelope: `success`, `message`, `data`.
 
+### 3.3 HTTP server concurrency
+
+cpp-httplib serves each connection on one worker from a fixed pool, and the
+worker stays with the connection while it waits for the next keep-alive
+request. With the library defaults (max(8, cores - 1) workers, 5 s
+keep-alive, listen backlog 5) a few idle sockets and slow handlers occupied
+every worker, and every route stalled together (29 Nov 2026, NMC-G01).
+`nmc_server/src/Core/HttpServerTuning.*` now configures the server:
+
+| Setting | Default | Variable |
+|---|---|---|
+| Worker threads | max(64, 4 x cores), at most 512, and at least the bulkhead total + 16 | `NMC_HTTP_THREADS` |
+| Accepted sockets waiting for a worker (then closed) | 4 x threads | `NMC_HTTP_MAX_QUEUED` |
+| Keep-alive idle timeout / requests per connection | 2 s / 100 | `NMC_HTTP_KEEPALIVE_TIMEOUT_SECONDS`, `NMC_HTTP_KEEPALIVE_MAX_REQUESTS` |
+| Read / write timeout | 3 s / 5 s | `NMC_HTTP_READ_TIMEOUT_SECONDS`, `NMC_HTTP_WRITE_TIMEOUT_SECONDS` |
+| Deferred accept (Linux `TCP_DEFER_ACCEPT`): silent connections stay in the kernel and never take a worker | 5 s | `NMC_HTTP_DEFER_ACCEPT_SECONDS` (0 disables) |
+| Listen backlog | 1024 (compile time, capped by `net.core.somaxconn`) | `CPPHTTPLIB_LISTEN_BACKLOG` |
+
+Slow route domains are bounded by bulkheads, so a stalled dependency can
+hold at most its own share of workers. A request over its domain's cap waits
+up to `NMC_HTTP_BULKHEAD_WAIT_MS` (default 500 ms) and is then answered
+`503` with `Retry-After: 1`. The hook runs before authentication and before
+the request body is read.
+
+| Domain | Routes | Default cap | Variable |
+|---|---|---|---|
+| `kubernetes` | `/k8s/*`, `/vcluster/*` | 16 | `NMC_HTTP_BULKHEAD_KUBERNETES` |
+| `k8s_liveness` | `/k8s/node-resources` (watchdog liveness, private client) | 4 | `NMC_HTTP_BULKHEAD_K8S_LIVENESS` |
+| `devices` | `/devices/*` (Redfish, IPMI, Turing Pi, DHCP, Home Assistant) | 6 | `NMC_HTTP_BULKHEAD_DEVICES` |
+| `providers` | `/providers/*`, `/openshift/*`, `/openstack/*`, `/proxmox/*` | 8 | `NMC_HTTP_BULKHEAD_PROVIDERS` |
+| `gail` | `/gail/*` | 8 | `NMC_HTTP_BULKHEAD_GAIL` |
+| `upstream` | `/aarnn/*`, `/github/*`, Tracey agent control and deep-dive, `/server/version`, `/auth/login` | 8 | `NMC_HTTP_BULKHEAD_UPSTREAM` |
+| `recruit` | `/node/recruit` | 2 | `NMC_HTTP_BULKHEAD_RECRUIT` |
+
+A cap of 0 leaves that domain unbounded; `NMC_HTTP_BULKHEADS_ENABLED=false`
+disables them all. `/health`, Tracey fleet views and heartbeats,
+`/auth/session` and dashboard assets are never bounded. The effective
+settings are logged at start-up. `tests/functional/server_concurrency_test.py`
+holds 120 silent sockets, 16 idle keep-alive sockets and 12 slow Gail calls
+open at once and requires `/health` and the Tracey heartbeat to answer in
+under 500 ms; it also checks that the old settings still reproduce the stall.
+
+Kubernetes handlers share one generated-client instance behind a recursive
+mutex, and the generated client sets no transfer timeout. Every handler now
+takes the mutex through `KubernetesCallScope`, which also installs a libcurl
+progress callback that aborts transfers after
+`NMC_K8S_REQUEST_TIMEOUT_SECONDS` (default 20). A stalled API server can
+therefore hold the mutex, and the `kubernetes` bulkhead's workers, for at
+most that long per handler (NMC-G03). The same test file checks this with a
+Kubernetes mock that answers only after 15 s.
+
+Remaining limits: a connection that has sent a request still holds its
+worker for up to the keep-alive timeout while it waits for the next one, so
+a client that opens hundreds of such connections can still exhaust the pool
+for a few seconds. Per-client connection limits belong in the reverse proxy
+in front of Continuum.
+
 ## 4. Authentication and Identity
 
 Server auth modes:

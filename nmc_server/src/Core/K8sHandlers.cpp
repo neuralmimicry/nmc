@@ -677,6 +677,31 @@ namespace {
 namespace NMC {
     namespace Server {
 
+        KubernetesCallScope::KubernetesCallScope(std::recursive_mutex& mutex, apiClient_t* client, int seconds)
+            : lock_(mutex), client_(client) {
+            if (client_ == nullptr || client_->progress_func == &KubernetesCallScope::abortAfterDeadline) {
+                return; // no client, or an outer scope on this thread already set the deadline
+            }
+            previousFunc_ = client_->progress_func;
+            previousData_ = client_->progress_data;
+            deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(std::max(1, seconds));
+            client_->progress_func = &KubernetesCallScope::abortAfterDeadline;
+            client_->progress_data = this;
+            installed_ = true;
+        }
+
+        KubernetesCallScope::~KubernetesCallScope() {
+            if (installed_) {
+                client_->progress_func = previousFunc_;
+                client_->progress_data = previousData_;
+            }
+        }
+
+        int KubernetesCallScope::abortAfterDeadline(void* data, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+            const auto* scope = static_cast<const KubernetesCallScope*>(data);
+            return scope != nullptr && std::chrono::steady_clock::now() >= scope->deadline_ ? 1 : 0;
+        }
+
         K8sHandlers::K8sHandlers(
                 const std::string& api_server_url,
                 const std::string &kubeconfig_path,
@@ -698,6 +723,16 @@ namespace NMC {
         sslConfig(nullptr),
         apiKeys(nullptr)
         {
+            if (const char* timeoutValue = std::getenv("NMC_K8S_REQUEST_TIMEOUT_SECONDS")) {
+                char* end = nullptr;
+                const long parsed = std::strtol(timeoutValue, &end, 10);
+                if (end != timeoutValue && end != nullptr && *end == '\0' && parsed >= 1 && parsed <= 600) {
+                    kubernetesRequestTimeoutSeconds = static_cast<int>(parsed);
+                } else {
+                    std::cerr << "Warning: NMC_K8S_REQUEST_TIMEOUT_SECONDS must be 1-600; using "
+                              << kubernetesRequestTimeoutSeconds << " s." << std::endl;
+                }
+            }
             const char* recoveryClusterId = std::getenv("NMC_K8S_CLUSTER_ID");
             if (recoveryClusterId) {
                 activeRecoveryClusterId = recoveryClusterId;
@@ -846,7 +881,7 @@ namespace NMC {
                 const std::string& namespaceName,
                 const std::string& resourceName
         ) {
-            std::lock_guard<std::recursive_mutex> apiClientLock(apiClientMutex);
+            KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
             if (namespaceName.empty() || resourceName.empty()) {
                 return std::nullopt;
             }
@@ -884,7 +919,7 @@ namespace NMC {
                 const std::string& plural,
                 const std::string& namespaceName
         ) {
-            std::lock_guard<std::recursive_mutex> apiClientLock(apiClientMutex);
+            KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
             if (namespaceName.empty()) {
                 return std::nullopt;
             }
@@ -1095,7 +1130,7 @@ namespace NMC {
         }
 
         void K8sHandlers::handleCreateK8sCluster(const httplib::Request& req, httplib::Response& res) {
-            std::lock_guard<std::recursive_mutex> apiClientLock(apiClientMutex);
+            KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
             try {
                 auto json_body = nlohmann::json::parse(req.body);
                 std::string name = json_body.value("name", "");
@@ -1162,7 +1197,7 @@ namespace NMC {
         }
 
         void K8sHandlers::handleDeleteK8sCluster(const httplib::Request& req, httplib::Response& res) {
-            std::lock_guard<std::recursive_mutex> apiClientLock(apiClientMutex);
+            KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
             try {
                 std::string id = extractClusterIdentifierFromRequest(req);
                 if (id.empty()) {
@@ -1214,7 +1249,7 @@ namespace NMC {
         }
 
         void K8sHandlers::handleGetK8sCluster(const httplib::Request& req, httplib::Response& res) {
-            std::lock_guard<std::recursive_mutex> apiClientLock(apiClientMutex);
+            KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
             try {
                 std::string id = extractClusterIdentifierFromRequest(req);
                 if (id.empty()) {
@@ -1261,7 +1296,7 @@ namespace NMC {
         }
 
         void K8sHandlers::handleGetK8sClusterDetails(const httplib::Request& req, httplib::Response& res) {
-            std::lock_guard<std::recursive_mutex> apiClientLock(apiClientMutex);
+            KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
             try {
                 const std::string identifier = extractClusterIdentifierFromRequest(req);
                 if (identifier.empty()) {
@@ -1748,7 +1783,7 @@ namespace NMC {
         }
 
         void K8sHandlers::handleGetKubeConfig(const httplib::Request& req, httplib::Response& res) {
-            std::lock_guard<std::recursive_mutex> apiClientLock(apiClientMutex);
+            KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
             try {
                 std::string id = extractClusterIdentifierFromRequest(req);
                 if (id.empty()) {
@@ -1821,7 +1856,7 @@ users:
         }
 
         void K8sHandlers::handleListK8sClusters(const httplib::Request& req, httplib::Response& res) {
-            std::lock_guard<std::recursive_mutex> apiClientLock(apiClientMutex);
+            KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
             try {
                 const std::string filterName = req.get_param_value("filter-name");
 
@@ -2081,7 +2116,7 @@ users:
         }
 
         void K8sHandlers::handleListK8sLocations(const httplib::Request& req, httplib::Response& res) {
-            std::lock_guard<std::recursive_mutex> apiClientLock(apiClientMutex);
+            KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
             try {
                 // The CoreV1API functions take the apiClient_t directly.
                 if (!apiClient) {
@@ -2323,7 +2358,7 @@ users:
         }
 
         void K8sHandlers::handleGetRefinerStatus(const httplib::Request& req, httplib::Response& res) {
-            std::lock_guard<std::recursive_mutex> apiClientLock(apiClientMutex);
+            KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
             try {
                 std::string namespaceName = req.has_param("namespace") ? trimCopy(req.get_param_value("namespace")) : "refiner";
                 std::string deploymentName = req.has_param("deployment") ? trimCopy(req.get_param_value("deployment")) : "refiner";
@@ -2613,7 +2648,7 @@ users:
         }
 
         void K8sHandlers::handleScaleRefiner(const httplib::Request& req, httplib::Response& res) {
-            std::lock_guard<std::recursive_mutex> apiClientLock(apiClientMutex);
+            KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
             try {
                 auto jsonBody = nlohmann::json::parse(req.body);
                 if (!jsonBody.is_object()) {
@@ -2717,7 +2752,7 @@ users:
         }
 
         void K8sHandlers::handleResumeK8sCluster(const httplib::Request& req, httplib::Response& res) {
-            std::lock_guard<std::recursive_mutex> apiClientLock(apiClientMutex);
+            KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
             try {
                 std::string id = extractClusterIdentifierFromRequest(req);
                 if (id.empty()) {
@@ -2789,7 +2824,7 @@ users:
         }
 
         void K8sHandlers::handleSuspendK8sCluster(const httplib::Request& req, httplib::Response& res) {
-            std::lock_guard<std::recursive_mutex> apiClientLock(apiClientMutex);
+            KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
             try {
                 std::string id = extractClusterIdentifierFromRequest(req);
                 if (id.empty()) {
@@ -2860,7 +2895,7 @@ users:
 
         // Vcluster management implementation
         void K8sHandlers::handleListVClusters(const httplib::Request& req, httplib::Response& res) {
-            std::lock_guard<std::recursive_mutex> apiClientLock(apiClientMutex);
+            KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
             try {
                 const std::string filterName = req.get_param_value("filter-name");
 
@@ -2949,7 +2984,7 @@ users:
         }
 
         void K8sHandlers::handleGetVCluster(const httplib::Request& req, httplib::Response& res) {
-            std::lock_guard<std::recursive_mutex> apiClientLock(apiClientMutex);
+            KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
             try {
                 std::string id = extractClusterIdentifierFromRequest(req);
                 if (id.empty()) {
@@ -3041,7 +3076,7 @@ users:
         }
 
         void K8sHandlers::handleDeleteVCluster(const httplib::Request& req, httplib::Response& res) {
-            std::lock_guard<std::recursive_mutex> apiClientLock(apiClientMutex);
+            KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
             try {
                 std::string id = extractClusterIdentifierFromRequest(req);
                 if (id.empty()) {
@@ -3154,7 +3189,7 @@ users:
         }
 
         void K8sHandlers::handleGetVClusterKubeConfig(const httplib::Request& req, httplib::Response& res) {
-            std::lock_guard<std::recursive_mutex> apiClientLock(apiClientMutex);
+            KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
             try {
                 std::string id = extractClusterIdentifierFromRequest(req);
                 if (id.empty()) {

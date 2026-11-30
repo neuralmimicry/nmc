@@ -8,6 +8,7 @@
 #include <mutex>
 #include <functional> // For std::function
 #include <optional>   // For std::optional
+#include <chrono>
 
 #include "../Models/K8sCluster.h"
 #include "../Models/CloudResponse.h"
@@ -34,6 +35,38 @@ extern "C" {
 
 namespace NMC {
     namespace Server {
+
+        /**
+         * @brief Holds the shared Kubernetes client for one handler and puts a
+         * deadline on every call made while it is held (NMC-G03).
+         *
+         * The generated Kubernetes C client sets no CURLOPT_TIMEOUT and
+         * libcurl's default connect timeout is 300 s, while every handler
+         * serialises on apiClientMutex. One stalled API call therefore held
+         * the mutex, and the HTTP workers queued behind it, for minutes. The
+         * scope locks the mutex and installs a libcurl progress callback that
+         * aborts any transfer once the deadline passes, so the mutex is held
+         * for at most NMC_K8S_REQUEST_TIMEOUT_SECONDS (default 20) per
+         * handler. Nested scopes on the same thread (the mutex is recursive)
+         * keep the outer deadline.
+         */
+        class KubernetesCallScope {
+        public:
+            KubernetesCallScope(std::recursive_mutex& mutex, apiClient_t* client, int seconds);
+            ~KubernetesCallScope();
+            KubernetesCallScope(const KubernetesCallScope&) = delete;
+            KubernetesCallScope& operator=(const KubernetesCallScope&) = delete;
+
+        private:
+            static int abortAfterDeadline(void* data, curl_off_t, curl_off_t, curl_off_t, curl_off_t);
+
+            std::lock_guard<std::recursive_mutex> lock_;
+            apiClient_t* client_{nullptr};
+            decltype(apiClient_t::progress_func) previousFunc_{nullptr};
+            void* previousData_{nullptr};
+            bool installed_{false};
+            std::chrono::steady_clock::time_point deadline_;
+        };
 
         /**
          * @brief A class to encapsulate Kubernetes (K8s) API handler logic.
@@ -145,6 +178,8 @@ namespace NMC {
             // together; recursive use is needed by recovery helpers that call the
             // public namespaced-resource readers from inside a request handler.
             std::recursive_mutex apiClientMutex;
+            /// Per-handler deadline for calls on apiClient (KubernetesCallScope).
+            int kubernetesRequestTimeoutSeconds{20};
             // Workload logs use an isolated client because the generated C client
             // stores response state on apiClient_t and other routes are concurrent.
             apiClient_t *workloadLogsApiClient{nullptr};

@@ -1143,7 +1143,7 @@ nlohmann::json K8sHandlers::inspectDeploymentRecoveryState(
 }
 
 void K8sHandlers::handleGetDeploymentRecoveryStatus(const httplib::Request& req, httplib::Response& res) {
-    std::lock_guard<std::recursive_mutex> apiClientLock(apiClientMutex);
+    KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
     std::lock_guard<std::mutex> recoveryLock(recoveryMutex);
     const std::string clusterId = req.get_param_value("cluster_id");
     const std::string namespaceName = req.get_param_value("namespace");
@@ -1234,7 +1234,7 @@ void K8sHandlers::handleGetDeploymentRecoveryStatus(const httplib::Request& req,
 }
 
 void K8sHandlers::handleRestartDeployment(const httplib::Request& req, httplib::Response& res) {
-    std::lock_guard<std::recursive_mutex> apiClientLock(apiClientMutex);
+    KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
     std::lock_guard<std::mutex> recoveryLock(recoveryMutex);
     try {
         const auto body = nlohmann::json::parse(req.body);
@@ -1461,7 +1461,7 @@ void K8sHandlers::handleRestartDeployment(const httplib::Request& req, httplib::
 }
 
 void K8sHandlers::handleGetDeploymentStatus(const httplib::Request& req, httplib::Response& res) {
-    std::lock_guard<std::recursive_mutex> apiClientLock(apiClientMutex);
+    KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
     const std::string clusterId = req.get_param_value("cluster_id");
     const std::string namespaceName = req.get_param_value("namespace");
     const std::string deploymentName = req.get_param_value("deployment");
@@ -1530,7 +1530,7 @@ void K8sHandlers::handleGetDeploymentStatus(const httplib::Request& req, httplib
 }
 
 void K8sHandlers::handleGetDeploymentEvents(const httplib::Request& req, httplib::Response& res) {
-    std::lock_guard<std::recursive_mutex> apiClientLock(apiClientMutex);
+    KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
     try {
         const std::string clusterId = trimCopy(req.get_param_value("cluster_id"));
         const std::string namespaceName = trimCopy(req.get_param_value("namespace"));
@@ -1755,7 +1755,7 @@ void K8sHandlers::handleGetDeploymentEvents(const httplib::Request& req, httplib
 }
 
 void K8sHandlers::handleGetStatefulSetStatus(const httplib::Request& req, httplib::Response& res) {
-    std::lock_guard<std::recursive_mutex> apiClientLock(apiClientMutex);
+    KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
     const std::string clusterId = req.get_param_value("cluster_id");
     const std::string namespaceName = req.get_param_value("namespace");
     const std::string statefulSetName = req.get_param_value("statefulset");
@@ -1845,7 +1845,7 @@ void K8sHandlers::handleGetStatefulSetStatus(const httplib::Request& req, httpli
 }
 
 void K8sHandlers::handleRolloutDeploymentImage(const httplib::Request& req, httplib::Response& res) {
-    std::lock_guard<std::recursive_mutex> apiClientLock(apiClientMutex);
+    KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
     if (!imageRolloutEnabled) {
         return sendErrorResponse(res, 403,
                 "Continuum Deployment image rollouts are disabled by NMC_K8S_IMAGE_ROLLOUT_ENABLED policy.");
@@ -2132,7 +2132,7 @@ void K8sHandlers::handleRolloutDeploymentImage(const httplib::Request& req, http
 
 void K8sHandlers::handleConfigureAarnnFpvStorage(const httplib::Request& req,
                                                httplib::Response& res) {
-    std::lock_guard<std::recursive_mutex> apiClientLock(apiClientMutex);
+    KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
     if (!imageRolloutEnabled) return sendErrorResponse(res, 403, "AARNN FPV configuration requires the enabled Continuum rollout policy.");
     if (!recoveryClientReady || !workloadLogsApiClient) return sendErrorResponse(res, 503, "Authenticated Kubernetes client is unavailable.");
     if (req.body.size() > 8192) return sendErrorResponse(res, 413, "FPV configuration exceeds 8 KiB.");
@@ -2303,7 +2303,7 @@ void K8sHandlers::handleConfigureAarnnFpvStorage(const httplib::Request& req,
 
 void K8sHandlers::handleConfigureOctoBot(const httplib::Request &req,
                                          httplib::Response &res) {
-  std::lock_guard<std::recursive_mutex> apiClientLock(apiClientMutex);
+  KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
   if (!octobotConfigurationEnabled) {
     return sendErrorResponse(res, 403,
                              "Continuum OctoBot configuration is disabled by "
