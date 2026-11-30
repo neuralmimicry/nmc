@@ -142,6 +142,8 @@ Important distinctions:
 - the CLI exposes lifecycle, config, and monitoring subcommands; `nmc vcluster create --config-file PATH` forwards a bounded JSON object as the server's nested advanced configuration
 - config metadata is stored in the server's in-memory `vclusterConfigsRef` map
 - backups are stored as `ConfigMap` objects in the `vcluster-backups` namespace
+- mutations and `get-config` need `continuum:control`; names, namespaces and path identifiers must be DNS-1123 labels; images must be in `NMC_VCLUSTER_ALLOWED_IMAGES`; the Role is namespaced and has no wildcard or RBAC rules (see `VCLUSTER_IMPLEMENTATION_STATUS.md`, "Access and safety rules")
+- generic-client calls go through `K8sHandlers::callGeneric`, which judges success by HTTP status and frees the client and response on every path
 
 ### 5.2 Tracey
 

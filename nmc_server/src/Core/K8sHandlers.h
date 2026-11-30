@@ -123,6 +123,11 @@ namespace NMC {
                                                                   const std::string& plural,
                                                                   const std::string& namespaceName);
 
+            /// Kubernetes DNS-1123 label: [a-z0-9]([-a-z0-9]*[a-z0-9])?, at most 63
+            /// characters. Used to validate vcluster names, namespaces and path
+            /// identifiers before they reach Kubernetes REST paths.
+            static bool isDnsLabel(const std::string& value);
+
         private:
             std::optional<std::string> deploymentLabelSelector(const nlohmann::json& deployment) const;
             std::optional<nlohmann::json> listWorkloadPods(const std::string& namespaceName,
@@ -172,6 +177,35 @@ namespace NMC {
             nlohmann::json inspectDeploymentRecoveryState(const std::string& namespaceName,
                                                           const std::string& deploymentName,
                                                           std::string& error);
+
+            /// Result of one generic-client call. The generated client returns
+            /// a body for every status except 401 (src/generic.c), so success
+            /// must be judged from the HTTP status, never from a non-null
+            /// pointer (NMC-G07).
+            struct K8sCallResult {
+                long status{0};
+                nlohmann::json body;
+                bool hasJsonBody{false};
+                bool ok() const { return status >= 200 && status < 300; }
+            };
+            /// Runs @p call with a fresh generic client and frees both the
+            /// client and the returned string on every path.
+            K8sCallResult callGeneric(const std::string& group,
+                                      const std::string& version,
+                                      const std::string& plural,
+                                      const std::function<char*(genericClient_t*)>& call);
+            /// A vcluster found by locateVCluster.
+            struct LocatedVCluster {
+                std::string namespaceName;
+                nlohmann::json statefulSet;
+            };
+            /// Finds the NMC-managed vcluster StatefulSet named @p id. Only
+            /// namespaces labelled vcluster.loft.sh/managed-by=nmc-server are
+            /// considered, and a StatefulSet counts only when its read returns
+            /// 200 and it carries the same label. Returns an HTTP status for
+            /// the caller (200, 400 for an invalid id, 404, or 502 when the
+            /// Kubernetes API fails) and sets @p error otherwise.
+            int locateVCluster(const std::string& id, LocatedVCluster& out, std::string& error);
 
             // VCluster helper methods
             bool createServiceAccount(const std::string& ns, const std::string& name);

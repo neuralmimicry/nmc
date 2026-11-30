@@ -37,6 +37,31 @@ Registered vcluster routes:
 - `GET /vcluster/health/{id}`
 - `GET /vcluster/resources/{id}`
 
+## Access and safety rules
+
+- Every non-GET vcluster route and `GET /vcluster/get-config/{id}` require
+  `continuum:control`; the other GET routes require `continuum:observe`.
+  `get-config` returns the decoded vcluster admin kubeconfig with
+  `Cache-Control: no-store`.
+- `{id}`, `name`, `namespace` and `service_account_name` must be DNS-1123
+  labels (lower-case letters, digits and `-`, at most 63 characters);
+  anything else is refused with 400 before Kubernetes is called.
+- `create` reuses an existing namespace only when it carries
+  `vcluster.loft.sh/managed-by=nmc-server`; any other existing namespace is
+  refused with 409.
+- The vcluster image repository must be in `NMC_VCLUSTER_ALLOWED_IMAGES`
+  (comma separated; an entry ending in `/` allows that prefix). The default
+  is `ghcr.io/loft-sh/vcluster`.
+- The ServiceAccount's Role is limited to workload objects in its own host
+  namespace (pods, services, endpoints, configmaps, secrets, PVCs, service
+  accounts, events, endpoint slices, ingresses; read-only apps objects). It
+  grants nothing in the RBAC API group and no wildcards. A Role left by an
+  older Continuum is replaced on the next create.
+- Each create step is judged by its Kubernetes HTTP status. If a step fails,
+  the request returns 502 and a namespace created by that request is deleted.
+- Lookups (`metrics`, `resources`, `get-config`) only consider namespaces and
+  StatefulSets labelled as NMC-managed and only count a 200 read as found.
+
 ## CLI Inventory
 
 Registered CLI subcommands:

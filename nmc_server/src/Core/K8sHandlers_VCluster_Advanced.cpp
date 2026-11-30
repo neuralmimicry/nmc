@@ -5,15 +5,162 @@
 #include "K8sHandlers.h"
 #include "../Models/VClusterConfig.h"
 #include "Utils.h"
+#include <cctype>
+#include <cstdlib>
 #include <ctime>
+#include <memory>
 #include <sstream>
 
 namespace NMC {
     namespace Server {
 
+        namespace {
+            /// Image repositories a vcluster may run (NMC_VCLUSTER_ALLOWED_IMAGES,
+            /// comma separated). An entry ending in '/' allows every repository
+            /// under that prefix; any other entry must match exactly. The
+            /// default is the upstream vcluster image only (NMC-G06).
+            bool vclusterImageAllowed(const std::string& repository, const std::string& tag) {
+                if (repository.empty() || tag.empty() || tag.size() > 128) {
+                    return false;
+                }
+                for (const char ch : tag) {
+                    if (!(std::isalnum(static_cast<unsigned char>(ch)) || ch == '.' || ch == '_' || ch == '-')) {
+                        return false;
+                    }
+                }
+                for (const char ch : repository) {
+                    if (!(std::islower(static_cast<unsigned char>(ch)) || std::isdigit(static_cast<unsigned char>(ch)) ||
+                          ch == '.' || ch == '_' || ch == '-' || ch == '/' || ch == ':')) {
+                        return false;
+                    }
+                }
+                const char* configured = std::getenv("NMC_VCLUSTER_ALLOWED_IMAGES");
+                const std::string list = (configured != nullptr && *configured != '\0')
+                                         ? std::string(configured)
+                                         : std::string("ghcr.io/loft-sh/vcluster");
+                std::stringstream entries(list);
+                std::string entry;
+                while (std::getline(entries, entry, ',')) {
+                    const auto first = entry.find_first_not_of(" \t");
+                    const auto last = entry.find_last_not_of(" \t");
+                    if (first == std::string::npos) {
+                        continue;
+                    }
+                    entry = entry.substr(first, last - first + 1);
+                    if (!entry.empty() && entry.back() == '/') {
+                        if (repository.rfind(entry, 0) == 0 && repository.size() > entry.size()) {
+                            return true;
+                        }
+                    } else if (repository == entry) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            bool isNmcManaged(const nlohmann::json& object) {
+                if (!object.is_object() || !object.contains("metadata") || !object["metadata"].is_object()) {
+                    return false;
+                }
+                const auto& metadata = object["metadata"];
+                if (!metadata.contains("labels") || !metadata["labels"].is_object()) {
+                    return false;
+                }
+                const auto& labels = metadata["labels"];
+                return labels.contains("vcluster.loft.sh/managed-by") &&
+                       labels["vcluster.loft.sh/managed-by"].is_string() &&
+                       labels["vcluster.loft.sh/managed-by"].get<std::string>() == "nmc-server";
+            }
+        } // namespace
+
         // ============================================================================
         // HELPER METHODS
         // ============================================================================
+
+        bool K8sHandlers::isDnsLabel(const std::string& value) {
+            if (value.empty() || value.size() > 63) {
+                return false;
+            }
+            for (size_t i = 0; i < value.size(); ++i) {
+                const char ch = value[i];
+                const bool alnum = std::islower(static_cast<unsigned char>(ch)) || std::isdigit(static_cast<unsigned char>(ch));
+                if (!alnum && !(ch == '-' && i > 0 && i + 1 < value.size())) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        K8sHandlers::K8sCallResult K8sHandlers::callGeneric(const std::string& group,
+                                                            const std::string& version,
+                                                            const std::string& plural,
+                                                            const std::function<char*(genericClient_t*)>& call) {
+            K8sCallResult result;
+            std::unique_ptr<genericClient_t, void (*)(genericClient_t*)> client(
+                    getGenericClient(group, version, plural), &genericClient_free);
+            if (!client) {
+                return result;
+            }
+            if (apiClient) {
+                apiClient->response_code = 0;
+            }
+            std::unique_ptr<char, void (*)(void*)> raw(call(client.get()), &std::free);
+            result.status = apiClient ? apiClient->response_code : 0;
+            if (raw && *raw.get() != '\0') {
+                auto parsed = nlohmann::json::parse(raw.get(), nullptr, false);
+                if (!parsed.is_discarded()) {
+                    result.body = std::move(parsed);
+                    result.hasJsonBody = true;
+                }
+            }
+            return result;
+        }
+
+        int K8sHandlers::locateVCluster(const std::string& id, LocatedVCluster& out, std::string& error) {
+            out = LocatedVCluster{};
+            if (!isDnsLabel(id)) {
+                error = "Invalid vcluster identifier: expected a DNS-1123 label.";
+                return 400;
+            }
+            const auto namespaces = callGeneric("", "v1", "namespaces", [](genericClient_t* client) {
+                return Generic_list(client);
+            });
+            if (!namespaces.ok() || !namespaces.hasJsonBody) {
+                error = "Failed to list namespaces (Kubernetes HTTP " + std::to_string(namespaces.status) + ").";
+                return 502;
+            }
+            if (!namespaces.body.contains("items") || !namespaces.body["items"].is_array()) {
+                error = "VCluster '" + id + "' not found.";
+                return 404;
+            }
+            for (const auto& ns : namespaces.body["items"]) {
+                if (!isNmcManaged(ns)) {
+                    continue;
+                }
+                const std::string nsName = ns["metadata"].value("name", "");
+                if (!isDnsLabel(nsName)) {
+                    continue;
+                }
+                const auto sts = callGeneric("apps", "v1", "statefulsets", [&](genericClient_t* client) {
+                    return Generic_readNamespacedResource(client, const_cast<char*>(nsName.c_str()), const_cast<char*>(id.c_str()));
+                });
+                if (sts.status == 404) {
+                    continue;
+                }
+                if (!sts.ok() || !sts.hasJsonBody) {
+                    error = "Failed to read StatefulSet " + nsName + "/" + id + " (Kubernetes HTTP " +
+                            std::to_string(sts.status) + ").";
+                    return 502;
+                }
+                if (isNmcManaged(sts.body)) {
+                    out.namespaceName = nsName;
+                    out.statefulSet = sts.body;
+                    return 200;
+                }
+            }
+            error = "VCluster '" + id + "' not found.";
+            return 404;
+        }
 
         bool K8sHandlers::createServiceAccount(const std::string& ns, const std::string& name) {
             nlohmann::json saObj = {
@@ -29,62 +176,84 @@ namespace NMC {
                 }}
             };
 
-            genericClient_t *saClient = getGenericClient("", "v1", "serviceaccounts");
-            if (!saClient) return false;
-
-            char *result = Generic_createNamespacedResource(
-                saClient,
-                (char*)ns.c_str(),
-                (char*)saObj.dump().c_str()
-            );
-
-            bool success = (result != nullptr || apiClient->response_code == 409); // 409 = already exists
-            if (result) free(result);
-            genericClient_free(saClient);
-            return success;
+            const std::string body = saObj.dump();
+            const auto result = callGeneric("", "v1", "serviceaccounts", [&](genericClient_t* client) {
+                return Generic_createNamespacedResource(client, const_cast<char*>(ns.c_str()), const_cast<char*>(body.c_str()));
+            });
+            return result.ok() || result.status == 409; // 409: already exists in our own namespace
         }
 
         bool K8sHandlers::createRBACResources(const std::string& ns, const std::string& sa_name,
                                                const std::vector<std::string>& roles) {
-            // Create Role with necessary permissions for vcluster
+            (void)roles; // caller-supplied role lists are not honoured: the Role below is fixed
+            // The vcluster syncer needs to manage workload objects inside its
+            // own host namespace only. Earlier code granted '*' verbs on '*'
+            // resources in the core, apps and rbac groups, which let anything
+            // running as this ServiceAccount read every Secret and bind any
+            // role in the namespace (NMC-G06). The rules below follow the
+            // upstream vcluster chart's namespaced Role, with no RBAC group.
+            const nlohmann::json readWrite = nlohmann::json::array({"get", "list", "watch", "create", "update", "patch", "delete"});
+            const nlohmann::json readOnly = nlohmann::json::array({"get", "list", "watch"});
             nlohmann::json roleObj = {
                 {"apiVersion", "rbac.authorization.k8s.io/v1"},
                 {"kind", "Role"},
                 {"metadata", {
                     {"name", sa_name + "-role"},
-                    {"namespace", ns}
+                    {"namespace", ns},
+                    {"labels", {{"app.kubernetes.io/managed-by", "nmc-server"}}}
                 }},
                 {"rules", nlohmann::json::array({
                     {
-                        {"apiGroups", nlohmann::json::array({"", "apps", "rbac.authorization.k8s.io"})},
-                        {"resources", nlohmann::json::array({"*"})},
-                        {"verbs", nlohmann::json::array({"*"})}
+                        {"apiGroups", nlohmann::json::array({""})},
+                        {"resources", nlohmann::json::array({"pods", "pods/log", "pods/status", "pods/attach",
+                                                             "pods/portforward", "pods/exec", "services",
+                                                             "endpoints", "configmaps", "secrets",
+                                                             "persistentvolumeclaims", "serviceaccounts", "events"})},
+                        {"verbs", readWrite}
+                    },
+                    {
+                        {"apiGroups", nlohmann::json::array({"apps"})},
+                        {"resources", nlohmann::json::array({"statefulsets", "replicasets", "deployments"})},
+                        {"verbs", readOnly}
+                    },
+                    {
+                        {"apiGroups", nlohmann::json::array({"discovery.k8s.io"})},
+                        {"resources", nlohmann::json::array({"endpointslices"})},
+                        {"verbs", readWrite}
+                    },
+                    {
+                        {"apiGroups", nlohmann::json::array({"networking.k8s.io"})},
+                        {"resources", nlohmann::json::array({"ingresses"})},
+                        {"verbs", readWrite}
                     }
                 })}
             };
 
-            genericClient_t *roleClient = getGenericClient("rbac.authorization.k8s.io", "v1", "roles");
-            if (!roleClient) return false;
+            const std::string roleBody = roleObj.dump();
+            const auto role = callGeneric("rbac.authorization.k8s.io", "v1", "roles", [&](genericClient_t* client) {
+                return Generic_createNamespacedResource(client, const_cast<char*>(ns.c_str()), const_cast<char*>(roleBody.c_str()));
+            });
+            if (role.status == 409) {
+                // An older Continuum created this Role with wildcard rules;
+                // replace it so the narrowed rules take effect.
+                const std::string roleName = sa_name + "-role";
+                const auto replaced = callGeneric("rbac.authorization.k8s.io", "v1", "roles", [&](genericClient_t* client) {
+                    return Generic_replaceNamespacedResource(client, ns.c_str(), roleName.c_str(), roleBody.c_str());
+                });
+                if (!replaced.ok()) {
+                    return false;
+                }
+            } else if (!role.ok()) {
+                return false;
+            }
 
-            char *role_result = Generic_createNamespacedResource(
-                roleClient,
-                (char*)ns.c_str(),
-                (char*)roleObj.dump().c_str()
-            );
-
-            bool role_success = (role_result != nullptr || apiClient->response_code == 409);
-            if (role_result) free(role_result);
-            genericClient_free(roleClient);
-
-            if (!role_success) return false;
-
-            // Create RoleBinding
             nlohmann::json rbObj = {
                 {"apiVersion", "rbac.authorization.k8s.io/v1"},
                 {"kind", "RoleBinding"},
                 {"metadata", {
                     {"name", sa_name + "-rolebinding"},
-                    {"namespace", ns}
+                    {"namespace", ns},
+                    {"labels", {{"app.kubernetes.io/managed-by", "nmc-server"}}}
                 }},
                 {"roleRef", {
                     {"apiGroup", "rbac.authorization.k8s.io"},
@@ -100,20 +269,11 @@ namespace NMC {
                 })}
             };
 
-            genericClient_t *rbClient = getGenericClient("rbac.authorization.k8s.io", "v1", "rolebindings");
-            if (!rbClient) return false;
-
-            char *rb_result = Generic_createNamespacedResource(
-                rbClient,
-                (char*)ns.c_str(),
-                (char*)rbObj.dump().c_str()
-            );
-
-            bool rb_success = (rb_result != nullptr || apiClient->response_code == 409);
-            if (rb_result) free(rb_result);
-            genericClient_free(rbClient);
-
-            return rb_success;
+            const std::string bindingBody = rbObj.dump();
+            const auto binding = callGeneric("rbac.authorization.k8s.io", "v1", "rolebindings", [&](genericClient_t* client) {
+                return Generic_createNamespacedResource(client, const_cast<char*>(ns.c_str()), const_cast<char*>(bindingBody.c_str()));
+            });
+            return binding.ok() || binding.status == 409;
         }
 
         bool K8sHandlers::createPodDisruptionBudget(const std::string& ns, const std::string& name,
@@ -133,19 +293,11 @@ namespace NMC {
                 }}
             };
 
-            genericClient_t *pdbClient = getGenericClient("policy", "v1", "poddisruptionbudgets");
-            if (!pdbClient) return false;
-
-            char *result = Generic_createNamespacedResource(
-                pdbClient,
-                (char*)ns.c_str(),
-                (char*)pdbObj.dump().c_str()
-            );
-
-            bool success = (result != nullptr || apiClient->response_code == 409);
-            if (result) free(result);
-            genericClient_free(pdbClient);
-            return success;
+            const std::string body = pdbObj.dump();
+            const auto result = callGeneric("policy", "v1", "poddisruptionbudgets", [&](genericClient_t* client) {
+                return Generic_createNamespacedResource(client, const_cast<char*>(ns.c_str()), const_cast<char*>(body.c_str()));
+            });
+            return result.ok() || result.status == 409;
         }
 
         bool K8sHandlers::createIngress(const std::string& ns, const std::string& name,
@@ -186,19 +338,11 @@ namespace NMC {
                 }}
             };
 
-            genericClient_t *ingressClient = getGenericClient("networking.k8s.io", "v1", "ingresses");
-            if (!ingressClient) return false;
-
-            char *result = Generic_createNamespacedResource(
-                ingressClient,
-                (char*)ns.c_str(),
-                (char*)ingressObj.dump().c_str()
-            );
-
-            bool success = (result != nullptr || apiClient->response_code == 409);
-            if (result) free(result);
-            genericClient_free(ingressClient);
-            return success;
+            const std::string body = ingressObj.dump();
+            const auto result = callGeneric("networking.k8s.io", "v1", "ingresses", [&](genericClient_t* client) {
+                return Generic_createNamespacedResource(client, const_cast<char*>(ns.c_str()), const_cast<char*>(body.c_str()));
+            });
+            return result.ok() || result.status == 409;
         }
 
         nlohmann::json K8sHandlers::buildVClusterStatefulSet(const std::string& name, const std::string& ns,
@@ -410,14 +554,24 @@ namespace NMC {
         void K8sHandlers::handleCreateVCluster(const httplib::Request& req, httplib::Response& res) {
             std::lock_guard<std::recursive_mutex> apiClientLock(apiClientMutex);
             try {
-                auto json_body = nlohmann::json::parse(req.body);
+                const auto json_body = nlohmann::json::parse(req.body, nullptr, false);
+                if (json_body.is_discarded() || !json_body.is_object()) {
+                    return sendErrorResponse(res, 400, "Invalid JSON payload.");
+                }
 
-                // Parse basic parameters
-                std::string name = json_body.value("name", "");
-                std::string vcluster_namespace = json_body.value("namespace", "vcluster-" + name);
-
+                // Parse and validate basic parameters (NMC-G06). Names flow into
+                // Kubernetes REST paths and object names, so they must be
+                // DNS-1123 labels.
+                const std::string name = json_body.value("name", "");
                 if (name.empty()) {
                     return sendErrorResponse(res, 400, "Missing required parameter: name.");
+                }
+                if (!isDnsLabel(name)) {
+                    return sendErrorResponse(res, 400, "Invalid vcluster name: expected a DNS-1123 label (lower-case letters, digits and '-', at most 63 characters).");
+                }
+                const std::string vcluster_namespace = json_body.value("namespace", "vcluster-" + name);
+                if (!isDnsLabel(vcluster_namespace)) {
+                    return sendErrorResponse(res, 400, "Invalid namespace: expected a DNS-1123 label.");
                 }
 
                 // Parse full VClusterConfig
@@ -429,8 +583,19 @@ namespace NMC {
                 if (config.security.service_account_name.empty()) {
                     config.security.service_account_name = name;
                 }
+                if (!isDnsLabel(config.security.service_account_name)) {
+                    return sendErrorResponse(res, 400, "Invalid service_account_name: expected a DNS-1123 label.");
+                }
+                if (!vclusterImageAllowed(config.vcluster_image, config.vcluster_image_tag)) {
+                    return sendErrorResponse(res, 400,
+                                             "VCluster image '" + config.vcluster_image + ":" + config.vcluster_image_tag +
+                                             "' is not allowed. Allowed repositories are set by NMC_VCLUSTER_ALLOWED_IMAGES.");
+                }
 
-                // Step 1: Create namespace
+                // Step 1: Create the namespace, or reuse one only if Continuum
+                // created it. Accepting any existing namespace let a caller
+                // place a wildcard Role inside, for example, the octobot
+                // namespace and read its secrets.
                 nlohmann::json namespaceObj = {
                     {"apiVersion", "v1"},
                     {"kind", "Namespace"},
@@ -442,84 +607,94 @@ namespace NMC {
                         }}
                     }}
                 };
-
-                genericClient_t *namespaceClient = getGenericClient("", "v1", "namespaces");
-                if (!namespaceClient) {
-                    return sendErrorResponse(res, 500, "Failed to create namespace client.");
+                const std::string namespaceBody = namespaceObj.dump();
+                const auto nsCreate = callGeneric("", "v1", "namespaces", [&](genericClient_t* client) {
+                    return Generic_createResource(client, namespaceBody.c_str());
+                });
+                bool createdNamespace = false;
+                if (nsCreate.ok()) {
+                    createdNamespace = true;
+                } else if (nsCreate.status == 409) {
+                    const auto existing = callGeneric("", "v1", "namespaces", [&](genericClient_t* client) {
+                        return Generic_readResource(client, vcluster_namespace.c_str());
+                    });
+                    if (!existing.ok() || !isNmcManaged(existing.body)) {
+                        return sendErrorResponse(res, 409,
+                                                 "Namespace '" + vcluster_namespace +
+                                                 "' already exists and is not managed by Continuum; choose another namespace.");
+                    }
+                } else {
+                    return sendErrorResponse(res, 502,
+                                             "Failed to create namespace for vcluster (Kubernetes HTTP " +
+                                             std::to_string(nsCreate.status) + ").");
                 }
 
-                char *ns_result = Generic_createResource(namespaceClient, (char*)namespaceObj.dump().c_str());
-                if (!ns_result && apiClient->response_code != 409) {
-                    genericClient_free(namespaceClient);
-                    return sendErrorResponse(res, 500, "Failed to create namespace for vcluster.");
-                }
-                if (ns_result) free(ns_result);
-                genericClient_free(namespaceClient);
+                // Every later failure removes what this request created, so a
+                // half-built vcluster is never reported as success.
+                auto failAndRollBack = [&](const std::string& message, long upstreamStatus) {
+                    std::string rollback = "nothing to roll back (namespace pre-existed)";
+                    if (createdNamespace) {
+                        const auto deleted = callGeneric("", "v1", "namespaces", [&](genericClient_t* client) {
+                            return Generic_deleteResource(client, vcluster_namespace.c_str());
+                        });
+                        rollback = deleted.ok() || deleted.status == 404
+                                   ? "namespace deletion requested"
+                                   : "namespace deletion failed (Kubernetes HTTP " + std::to_string(deleted.status) + ")";
+                    }
+                    sendErrorResponse(res, 502, message + " (Kubernetes HTTP " + std::to_string(upstreamStatus) +
+                                                "); rollback: " + rollback + ".");
+                };
 
                 // Step 2: Create ServiceAccount if enabled
                 if (config.security.auto_create_service_account) {
                     if (!createServiceAccount(vcluster_namespace, config.security.service_account_name)) {
-                        return sendErrorResponse(res, 500, "Failed to create ServiceAccount.");
+                        return failAndRollBack("Failed to create ServiceAccount", apiClient ? apiClient->response_code : 0);
                     }
 
                     // Step 3: Create RBAC resources
                     if (!createRBACResources(vcluster_namespace, config.security.service_account_name, config.security.rbac_roles)) {
-                        return sendErrorResponse(res, 500, "Failed to create RBAC resources.");
+                        return failAndRollBack("Failed to create RBAC resources", apiClient ? apiClient->response_code : 0);
                     }
                 }
 
                 // Step 4: Deploy vcluster StatefulSet
-                nlohmann::json vclusterStatefulSet = buildVClusterStatefulSet(name, vcluster_namespace, config);
-
-                genericClient_t *stsClient = getGenericClient("apps", "v1", "statefulsets");
-                if (!stsClient) {
-                    return sendErrorResponse(res, 500, "Failed to create StatefulSet client.");
+                const std::string stsBody = buildVClusterStatefulSet(name, vcluster_namespace, config).dump();
+                const auto stsCreate = callGeneric("apps", "v1", "statefulsets", [&](genericClient_t* client) {
+                    return Generic_createNamespacedResource(client, vcluster_namespace.c_str(), stsBody.c_str());
+                });
+                if (!stsCreate.ok() || !stsCreate.hasJsonBody) {
+                    return failAndRollBack("Failed to create vcluster StatefulSet", stsCreate.status);
                 }
-
-                char *sts_result = Generic_createNamespacedResource(
-                    stsClient,
-                    (char*)vcluster_namespace.c_str(),
-                    (char*)vclusterStatefulSet.dump().c_str()
-                );
-
-                if (!sts_result) {
-                    genericClient_free(stsClient);
-                    return sendErrorResponse(res, apiClient->response_code,
-                        "Failed to create vcluster StatefulSet: " + std::to_string(apiClient->response_code));
-                }
-
-                auto created_sts = nlohmann::json::parse(sts_result);
-                free(sts_result);
-                genericClient_free(stsClient);
+                const auto& created_sts = stsCreate.body;
 
                 // Step 5: Create service
-                nlohmann::json vclusterService = buildVClusterService(name, vcluster_namespace, config.networking);
-
-                genericClient_t *svcClient = getGenericClient("", "v1", "services");
-                if (svcClient) {
-                    char *svc_result = Generic_createNamespacedResource(
-                        svcClient,
-                        (char*)vcluster_namespace.c_str(),
-                        (char*)vclusterService.dump().c_str()
-                    );
-                    if (svc_result) free(svc_result);
-                    genericClient_free(svcClient);
+                const std::string svcBody = buildVClusterService(name, vcluster_namespace, config.networking).dump();
+                const auto svcCreate = callGeneric("", "v1", "services", [&](genericClient_t* client) {
+                    return Generic_createNamespacedResource(client, vcluster_namespace.c_str(), svcBody.c_str());
+                });
+                if (!svcCreate.ok() && svcCreate.status != 409) {
+                    return failAndRollBack("Failed to create vcluster Service", svcCreate.status);
                 }
 
                 // Step 6: Create Ingress if enabled
-                if (config.networking.enable_ingress) {
-                    createIngress(vcluster_namespace, name, config.networking);
+                if (config.networking.enable_ingress &&
+                    !createIngress(vcluster_namespace, name, config.networking)) {
+                    return failAndRollBack("Failed to create vcluster Ingress", apiClient ? apiClient->response_code : 0);
                 }
 
                 // Step 7: Create PodDisruptionBudget if HA is enabled
                 if (config.ha.enable_pod_disruption_budget && config.ha.replicas > 1) {
                     std::map<std::string, std::string> matchLabels = {{"app", name}};
-                    createPodDisruptionBudget(vcluster_namespace, name, config.ha.min_available, matchLabels);
+                    if (!createPodDisruptionBudget(vcluster_namespace, name, config.ha.min_available, matchLabels)) {
+                        return failAndRollBack("Failed to create PodDisruptionBudget", apiClient ? apiClient->response_code : 0);
+                    }
                 }
 
                 // Step 8: Build response
                 Models::K8sCluster vcluster;
-                vcluster.id = created_sts["metadata"].value("uid", config.id);
+                vcluster.id = created_sts.contains("metadata") && created_sts["metadata"].is_object()
+                              ? created_sts["metadata"].value("uid", config.id)
+                              : config.id;
                 vcluster.name = name;
                 vcluster.region = "vcluster";
                 vcluster.status = "Provisioning";

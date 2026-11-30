@@ -23,6 +23,43 @@
 namespace {
     constexpr curl_off_t maxBoundedPodListBytes = 8 * 1024 * 1024;
 
+    /// Strict RFC 4648 base64 decoder (standard alphabet, '=' padding,
+    /// whitespace ignored) for Kubernetes Secret data.
+    bool decodeBase64(const std::string& input, std::string& output) {
+        output.clear();
+        uint32_t buffer = 0;
+        int bits = 0;
+        size_t padding = 0;
+        for (const char ch : input) {
+            if (ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t') {
+                continue;
+            }
+            if (ch == '=') {
+                ++padding;
+                continue;
+            }
+            if (padding > 0) {
+                return false; // data after padding
+            }
+            int value = -1;
+            if (ch >= 'A' && ch <= 'Z') value = ch - 'A';
+            else if (ch >= 'a' && ch <= 'z') value = ch - 'a' + 26;
+            else if (ch >= '0' && ch <= '9') value = ch - '0' + 52;
+            else if (ch == '+') value = 62;
+            else if (ch == '/') value = 63;
+            if (value < 0) {
+                return false;
+            }
+            buffer = (buffer << 6) | static_cast<uint32_t>(value);
+            bits += 6;
+            if (bits >= 8) {
+                bits -= 8;
+                output.push_back(static_cast<char>((buffer >> bits) & 0xFFU));
+            }
+        }
+        return padding <= 2;
+    }
+
     struct ScopedKubernetesDeadline {
         apiClient_t* client;
         decltype(apiClient_t::progress_func) previous;
@@ -3124,94 +3161,42 @@ users:
                     return sendErrorResponse(res, 400, "Missing vcluster identifier.");
                 }
 
-                // Find the vcluster and retrieve its kubeconfig secret
-                genericClient_t *namespaceClient = getGenericClient("", "v1", "namespaces");
-                if (!namespaceClient) {
-                    return sendErrorResponse(res, 500, "Failed to create namespace client.");
-                }
-
-                char *ns_list_str = Generic_list(namespaceClient);
-                if (!ns_list_str) {
-                    genericClient_free(namespaceClient);
-                    return sendErrorResponse(res, 500, "Failed to list namespaces.");
-                }
-
-                auto ns_list = nlohmann::json::parse(ns_list_str);
-                free(ns_list_str);
-                genericClient_free(namespaceClient);
-
-                std::string target_namespace;
-                bool found = false;
-
-                genericClient_t *stsClient = getGenericClient("apps", "v1", "statefulsets");
-                if (!stsClient) {
-                    return sendErrorResponse(res, 500, "Failed to create StatefulSet client.");
-                }
-
-                if (ns_list.contains("items") && ns_list["items"].is_array()) {
-                    for (const auto& ns : ns_list["items"]) {
-                        std::string ns_name = ns["metadata"].value("name", "");
-                        if (ns_name.find("vcluster") == std::string::npos) {
-                            continue;
-                        }
-
-                        char *sts_read_str = Generic_readNamespacedResource(
-                            stsClient,
-                            (char*)ns_name.c_str(),
-                            (char*)id.c_str()
-                        );
-
-                        if (sts_read_str) {
-                            auto sts = nlohmann::json::parse(sts_read_str);
-                            free(sts_read_str);
-
-                            auto labels = sts["metadata"].value("labels", nlohmann::json::object());
-                            if (labels.value("vcluster.loft.sh/managed-by", "") == "nmc-server") {
-                                target_namespace = ns_name;
-                                found = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                genericClient_free(stsClient);
-
-                if (!found) {
-                    return sendErrorResponse(res, 404, "VCluster '" + id + "' not found.");
+                LocatedVCluster located;
+                std::string locateError;
+                const int locateStatus = locateVCluster(id, located, locateError);
+                if (locateStatus != 200) {
+                    return sendErrorResponse(res, locateStatus, locateError);
                 }
 
                 // Get the kubeconfig from the vcluster secret
-                genericClient_t *secretClient = getGenericClient("", "v1", "secrets");
-                if (!secretClient) {
-                    return sendErrorResponse(res, 500, "Failed to create secret client.");
-                }
-
-                std::string secret_name = "vc-" + id;
-                char *secret_str = Generic_readNamespacedResource(
-                    secretClient,
-                    (char*)target_namespace.c_str(),
-                    (char*)secret_name.c_str()
-                );
-
-                if (!secret_str) {
-                    genericClient_free(secretClient);
+                const std::string secret_name = "vc-" + id;
+                const auto secret = callGeneric("", "v1", "secrets", [&](genericClient_t* client) {
+                    return Generic_readNamespacedResource(client, located.namespaceName.c_str(), secret_name.c_str());
+                });
+                if (secret.status == 404) {
                     return sendErrorResponse(res, 404, "VCluster kubeconfig secret not found.");
                 }
+                if (!secret.ok() || !secret.hasJsonBody) {
+                    return sendErrorResponse(res, 502, "Failed to read the vcluster kubeconfig secret (Kubernetes HTTP " +
+                                                       std::to_string(secret.status) + ").");
+                }
 
-                auto secret = nlohmann::json::parse(secret_str);
-                free(secret_str);
-                genericClient_free(secretClient);
-
-                std::string kubeconfig_content = "Kubeconfig for vcluster '" + id + "' not yet available.";
-                if (secret.contains("data") && secret["data"].contains("config")) {
-                    kubeconfig_content = secret["data"]["config"].get<std::string>();
+                // Secret data is base64-encoded; the old handler returned it
+                // still encoded (NMC-G07).
+                if (!secret.body.contains("data") || !secret.body["data"].is_object() ||
+                    !secret.body["data"].contains("config") || !secret.body["data"]["config"].is_string()) {
+                    return sendErrorResponse(res, 404, "Kubeconfig for vcluster '" + id + "' is not yet available.");
+                }
+                std::string kubeconfig_content;
+                if (!decodeBase64(secret.body["data"]["config"].get<std::string>(), kubeconfig_content)) {
+                    return sendErrorResponse(res, 502, "The vcluster kubeconfig secret is not valid base64.");
                 }
 
                 Models::CloudResponse apiResponse;
                 apiResponse.success = true;
                 apiResponse.message = "VCluster kubeconfig retrieved successfully.";
                 apiResponse.data["kubeconfig"] = kubeconfig_content;
+                res.set_header("Cache-Control", "no-store");
                 sendJsonResponse(res, apiResponse);
 
             } catch (const std::exception& e) {
