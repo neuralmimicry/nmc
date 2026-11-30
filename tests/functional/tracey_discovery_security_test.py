@@ -267,9 +267,6 @@ def run_enforcing_server() -> None:
     })
     try:
         server.start()
-        discovery = server.discovery()
-        assert_true(discovery.get("listener_active") is True, f"listener should be active: {discovery}")
-        assert_true(discovery.get("trusted_key_count") == 2, f"two trusted keys expected: {discovery}")
 
         # 1. Forged announcements are refused before anything is stored.
         server.send_datagram(encode(build_announcement("tracey-evil", outside.url, key=None)))
@@ -278,11 +275,15 @@ def run_enforcing_server() -> None:
         server.send_datagram(encode(forged))
         server.send_datagram(encode(build_announcement("tracey-evil", outside.url, key="attacker-guess")))
         server.send_datagram(b'{"agent_id":"tracey-evil","status_addr":"' + outside.url.encode() + b'"}')
-        wait_until(lambda: server.discovery().get("rejected", {}).get("signature", 0) >= 3, 5,
-                   "forged announcements were not counted as signature failures")
         time.sleep(2.5)
+        assert_true(outside.snapshot() == [],
+                    f"Continuum contacted an address from a forged announcement: {outside.snapshot()}")
         assert_true("tracey-evil" not in server.agents(), "a forged announcement created an agent")
-        assert_true(outside.snapshot() == [], "Continuum contacted an address from a forged announcement")
+        discovery = server.discovery()
+        assert_true(discovery.get("listener_active") is True, f"listener should be active: {discovery}")
+        assert_true(discovery.get("trusted_key_count") == 2, f"two trusted keys expected: {discovery}")
+        assert_true(discovery.get("rejected", {}).get("signature", 0) >= 3,
+                    f"forged announcements were not counted as signature failures: {discovery}")
 
         # 2. A verified agent inside the bearer allowlist is polled with the token.
         good = build_announcement("tracey-good", inside.url)
