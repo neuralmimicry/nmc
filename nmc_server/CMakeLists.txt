@@ -292,8 +292,10 @@ if (NMC_SERVER_BUILD_TESTS)
             src/Core/NetSecurity.cpp
     )
     target_link_libraries(nmc_tracey_discovery_auth_test PRIVATE nlohmann_json::nlohmann_json nmc_blake3 Threads::Threads)
+    add_executable(nmc_bounded_lru_cache_test ${CMAKE_SOURCE_DIR}/../tests/unit/bounded_lru_cache_test.cpp)
     if (CMAKE_CXX_COMPILER_ID MATCHES "(GNU|Clang)")
         target_compile_options(nmc_tracey_discovery_auth_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        target_compile_options(nmc_bounded_lru_cache_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
 endif()
 

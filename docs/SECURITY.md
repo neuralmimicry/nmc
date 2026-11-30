@@ -27,6 +27,19 @@ Server auth modes:
 
 Additional details:
 - OIDC mode fails closed when validation is not configured correctly.
+- In token mode the static `NMC_AUTH_TOKEN` is compared first, in constant
+  time, so callers using it (observers, Conductor) never wait on Customers.
+- Other bearer tokens are validated against `NMC_CENTRAL_AUTH_SESSION_URL`.
+  Results are cached by the SHA-256 of the token in two bounded LRU caches,
+  one for accepted and one for refused tokens, so a flood of random tokens
+  can only churn the refused cache and never evicts a valid session.
+  Concurrent requests with the same token share one lookup; waiters give up
+  after three lookup timeouts. At most `NMC_CENTRAL_AUTH_MAX_INFLIGHT`
+  distinct tokens are looked up at once, and further unknown tokens get 503
+  immediately. The Customers host name is resolved with the lookup's own
+  deadline (cpp-httplib has no DNS timeout) and the connection is pinned to
+  the result. Point `NMC_CENTRAL_AUTH_SESSION_URL` at the internal Customers
+  service rather than the public ingress.
 - `/health` remains intentionally unauthenticated for liveness probing.
 - docs routes are public when docs are enabled.
 
@@ -214,6 +227,10 @@ These controls are still required in deployment:
 
 - `NMC_AUTH_MODE`: `token`, `oidc`, or `off`
 - `NMC_AUTH_TOKEN`: shared secret for token mode
+- `NMC_CENTRAL_AUTH_SESSION_URL`, `NMC_CENTRAL_AUTH_TIMEOUT_MS` (default 3000), `NMC_CENTRAL_AUTH_CACHE_TTL_MS` (accepted tokens, default 15000)
+- `NMC_CENTRAL_AUTH_NEGATIVE_CACHE_TTL_MS`: how long a refused token stays refused (default 15000)
+- `NMC_CENTRAL_AUTH_CACHE_MAX_ENTRIES`: LRU bound for each of the accepted and refused caches (default 4096)
+- `NMC_CENTRAL_AUTH_MAX_INFLIGHT`: distinct tokens looked up at once before callers get 503 (default 32)
 - `NMC_DOCS_ENABLED`: enable/disable built-in docs routes
 - `NMC_MAX_BODY_BYTES`: request body size cap
 - `NMC_LOG_BODY_BYTES`: max logged body length before truncation

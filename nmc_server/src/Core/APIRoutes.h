@@ -28,6 +28,7 @@
 #include "OIDCValidator.h"
 #include "ProviderComputeJobManager.h"
 #include "ServerStateStore.h"
+#include "BoundedLruCache.h"
 #include "NetSecurity.h"
 #include "TraceyCVEIntel.h"
 #include "TraceyDiscoveryAuth.h"
@@ -311,9 +312,21 @@ namespace NMC::Server {
         std::string centralAuthSessionUrl;
         std::string centralAuthLoginUrl;
         int64_t centralAuthCacheTtlMs{15000};
+        /// How long a token Customers refused (401/403) stays refused locally
+        /// (NMC_CENTRAL_AUTH_NEGATIVE_CACHE_TTL_MS).
+        int64_t centralAuthNegativeCacheTtlMs{15000};
         int64_t centralAuthTimeoutMs{3000};
         bool centralAuthTlsVerify{true};
-        mutable std::unordered_map<std::string, CentralAuthCacheEntry> centralAuthTokenCache;
+        /// Distinct tokens that may be looked up at once
+        /// (NMC_CENTRAL_AUTH_MAX_INFLIGHT); beyond it callers get 503 at once
+        /// instead of each opening another connection to Customers.
+        size_t centralAuthMaxInflight{32};
+        /// Accepted and refused lookups are cached separately, keyed by the
+        /// SHA-256 of the token, each with an LRU bound
+        /// (NMC_CENTRAL_AUTH_CACHE_MAX_ENTRIES): random tokens can only churn
+        /// the refused cache and can never evict a valid session.
+        mutable BoundedLruCache<CentralAuthCacheEntry> centralAuthAcceptedCache{4096};
+        mutable BoundedLruCache<CentralAuthCacheEntry> centralAuthRefusedCache{4096};
         mutable std::unordered_set<std::string> centralAuthTokensInFlight;
         mutable std::mutex centralAuthCacheMutex;
         mutable std::condition_variable centralAuthCacheChanged;
@@ -349,6 +362,8 @@ namespace NMC::Server {
         bool shouldLogBody(const std::string& path) const;
         std::string redactBody(const std::string& body) const;
         std::string extractAuthToken(const httplib::Request& req) const;
+        /// Constant-time comparison with NMC_AUTH_TOKEN (false when unset).
+        bool matchesStaticToken(const std::string& token) const;
         nlohmann::json centralAuthClaimsJson(const CentralAuthCacheEntry& entry) const;
         CentralAuthValidationStatus validateCentralAuthToken(const std::string& token, nlohmann::json* claimsOut = nullptr) const;
         void registerDocsAndAuthRoutes(httplib::Server& svr, const RouteGuard& guard);

@@ -136,6 +136,9 @@ run "$ARTIFACT_TEST_DIR/github-artifact-transport-test"
 log "verifying Tracey discovery signatures and bearer allowlist (unit)"
 run "$SERVER_BUILD_DIR/nmc_tracey_discovery_auth_test"
 
+log "verifying the bounded central-auth cache (unit)"
+run "$SERVER_BUILD_DIR/nmc_bounded_lru_cache_test"
+
 log "running functional server authorisation integration test"
 run env NMC_SERVER_BIN="$SERVER_BIN" python3 tests/functional/server_authz_integration_test.py
 

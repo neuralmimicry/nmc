@@ -81,6 +81,26 @@ namespace NMC::Server {
                 envOr("NMC_CENTRAL_AUTH_TLS_VERIFY", "NM_CENTRAL_AUTH_TLS_VERIFY"),
                 true
         );
+        centralAuthNegativeCacheTtlMs = parseInt64Value(
+                envOr("NMC_CENTRAL_AUTH_NEGATIVE_CACHE_TTL_MS", "NM_CENTRAL_AUTH_NEGATIVE_CACHE_TTL_MS"),
+                15'000,
+                1'000,
+                600'000
+        );
+        centralAuthMaxInflight = static_cast<size_t>(parseInt64Value(
+                envOr("NMC_CENTRAL_AUTH_MAX_INFLIGHT", "NM_CENTRAL_AUTH_MAX_INFLIGHT"),
+                32,
+                1,
+                1024
+        ));
+        const auto centralAuthCacheEntries = static_cast<size_t>(parseInt64Value(
+                envOr("NMC_CENTRAL_AUTH_CACHE_MAX_ENTRIES", "NM_CENTRAL_AUTH_CACHE_MAX_ENTRIES"),
+                4096,
+                64,
+                1'000'000
+        ));
+        centralAuthAcceptedCache.setCapacity(centralAuthCacheEntries);
+        centralAuthRefusedCache.setCapacity(centralAuthCacheEntries);
 
         if (authMode == "off") {
             authRequired = false;
