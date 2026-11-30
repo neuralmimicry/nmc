@@ -164,6 +164,7 @@ These controls are still required in deployment:
 - `NMC_MAX_BODY_BYTES`: request body size cap
 - `NMC_LOG_BODY_BYTES`: max logged body length before truncation
 - `NMC_RELEASE_CHECK_URL`: override release-check endpoint
+- HTTP worker pool and timeouts (see `docs/ARCHITECTURE.md`, "HTTP server concurrency"): `NMC_HTTP_THREADS`, `NMC_HTTP_MAX_QUEUED`, `NMC_HTTP_KEEPALIVE_TIMEOUT_SECONDS`, `NMC_HTTP_KEEPALIVE_MAX_REQUESTS`, `NMC_HTTP_READ_TIMEOUT_SECONDS`, `NMC_HTTP_WRITE_TIMEOUT_SECONDS`, `NMC_HTTP_DEFER_ACCEPT_SECONDS`, `NMC_HTTP_BULKHEADS_ENABLED`, `NMC_HTTP_BULKHEAD_WAIT_MS`, `NMC_HTTP_BULKHEAD_<DOMAIN>`
 - Compatibility aliases: `NM_AUTH_MODE`, `NM_AUTH_TOKEN`, and `NM_OIDC_*`
 
 ### 5.2 OIDC validation
@@ -182,6 +183,7 @@ These controls are still required in deployment:
 
 - `KUBECONFIG` or `NMC_KUBECONFIG`
 - `NMC_K8S_API_URL`
+- `NMC_K8S_REQUEST_TIMEOUT_SECONDS`: deadline for all Kubernetes calls one handler makes on the shared client (default 20)
 - `NMC_OSHIFT_API_URL`
 - `NMC_OPENSTACK_API_URL`
 - `NMC_PROXMOX_API_URL`

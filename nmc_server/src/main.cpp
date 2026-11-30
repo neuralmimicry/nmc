@@ -6,6 +6,7 @@
 #include "APIRoutes.h"   // Our route handler class
 #include "VersionCheck.h"
 #include "K8sHandlers.h"
+#include "HttpServerTuning.h"
 #include <string>
 #include <vector>        // Required for std::vector
 #include <algorithm>     // Required for std::find
@@ -315,9 +316,19 @@ int main(int argc, char* argv[]) {
         // Phase 4: register API routes and start HTTP listener.
         NMC::Server::APIRoutes apiRoutes(svr);
 
-        // Set server connection timeout in seconds (optional)
-        svr.set_read_timeout(5);  // Read timeout for request
-        svr.set_write_timeout(5); // Write timeout for response
+        // Bounded worker pool, short keep-alive/read timeouts and per-domain
+        // bulkheads (NMC-G01): idle sockets and slow dependencies can no
+        // longer occupy every worker and stall /health with everything else.
+        auto routeBulkheads = NMC::Server::RouteBulkheads::fromEnvironment();
+        const auto httpTuning = NMC::Server::HttpServerTuning::fromEnvironment(
+                std::thread::hardware_concurrency(), routeBulkheads->totalLimit());
+        httpTuning.apply(svr);
+        routeBulkheads->install(svr);
+        spdlog::info("HTTP server tuning: {}", httpTuning.describe());
+        for (const auto& domain : routeBulkheads->domains()) {
+            spdlog::info("HTTP bulkhead {}: limit {}", domain.name,
+                         routeBulkheads->enabled() && domain.limit > 0 ? std::to_string(domain.limit) : std::string("unbounded"));
+        }
 
         // Listen on port 8080 (you can change this)
         const char* host = "0.0.0.0"; // Listen on all available network interfaces

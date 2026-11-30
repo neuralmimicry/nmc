@@ -127,6 +127,10 @@ Binary resolution order in the server functional test is:
 
 The harness runs without a live Kubernetes cluster, but the build path is still heavier than the CLI because `nmc_server` embeds the Kubernetes C client and fetches several dependencies at configure/build time.
 
+### 3.3 HTTP concurrency regression test
+
+`tests/functional/server_concurrency_test.py` runs right after the server build. It starts a real `nmc_server` and holds 120 silent TCP connections, 16 idle keep-alive connections and 12 slow (3 s) Gail calls open at once. `/health` and the authenticated Tracey heartbeat must answer in under 500 ms; Gail calls over the bulkhead must get a fast 503 with `Retry-After`. It also runs the old settings (8 workers, 5 s keep-alive, no deferred accept, no bulkheads) and requires them to stall, so the test proves it can still detect the regression. A final case uses a Kubernetes mock that answers after 15 s and requires the per-handler Kubernetes deadline to bound two concurrent `/vcluster/list` calls. See `docs/ARCHITECTURE.md` section 3.3.
+
 ## 4. How To Run
 
 From the repository root:

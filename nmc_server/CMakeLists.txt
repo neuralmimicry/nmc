@@ -178,6 +178,7 @@ set(NMC_SERVER_SOURCES
         src/Core/APIRoutes_Tracey.cpp
         src/Core/APIRoutes_TraceyAdaptiveAssessment.cpp
         src/Core/APIRoutes_TraceyRuntime.cpp
+        src/Core/HttpServerTuning.cpp
         src/Core/K8sHandlers.cpp
         src/Core/K8sHandlers_Recovery.cpp
         src/Core/DeviceManagement.cpp
@@ -244,6 +245,11 @@ if (PkgConfig_FOUND)
     endif()
 endif()
 target_compile_definitions(nmc_server PRIVATE NMC_SERVER_VERSION="${NMC_SERVER_VERSION}")
+# cpp-httplib's default listen backlog is 5, so a burst of dashboard
+# connections overflowed the accept queue (NMC-G01). The kernel still caps
+# this at net.core.somaxconn. Every nmc_server translation unit sees the same
+# value, so httplib's inline functions stay ODR-consistent.
+target_compile_definitions(nmc_server PRIVATE CPPHTTPLIB_LISTEN_BACKLOG=1024)
 
 # Add compiler warnings for best practices
 if (CMAKE_CXX_COMPILER_ID MATCHES "(GNU|Clang)")
