@@ -519,6 +519,16 @@ namespace NMC::Server {
                 }
                 return {"aarnn", SERVICE_ACCESS_CONTROL};
             }
+            if (path.rfind("/vcluster/", 0) == 0) {
+                // Creating or changing a vcluster runs a caller-chosen workload
+                // with namespaced RBAC through Continuum's cluster credentials,
+                // and get-config returns the vcluster admin kubeconfig, so
+                // both need control (NMC-G06). Read-only views stay observe.
+                if (method != "GET" || path.rfind("/vcluster/get-config/", 0) == 0) {
+                    return {"continuum", SERVICE_ACCESS_CONTROL};
+                }
+                return {"continuum", SERVICE_ACCESS_OBSERVE};
+            }
             if (path.rfind("/github/actions/", 0) == 0) {
                 return {"github_actions", method == "GET" ? SERVICE_ACCESS_OBSERVE : SERVICE_ACCESS_CONTROL};
             }

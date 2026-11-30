@@ -150,6 +150,9 @@ else
   log "skipping dashboard browser tests (Firefox, geckodriver and Node.js are required)"
 fi
 
+log "running vcluster safety functional test"
+run env NMC_SERVER_BIN="$SERVER_BIN" python3 tests/functional/vcluster_safety_test.py
+
 if (( CI_MODE )); then
   log "ci preflight completed"
 else

@@ -97,6 +97,10 @@ Run `node tests/functional/dashboard_device_safety_browser_test.mjs` to exercise
 
 The canonical preflight runs these browser tests when Node.js, Firefox and geckodriver are available; other build hosts report a clear skip. Set `FIREFOX_BIN` or `WEBDRIVER_BIN` to override executable discovery. Set `NMC_BROWSER_PROFILE_ROOT` when a confined browser such as Firefox Snap requires profiles to live in a specific writable directory. These tests use mock API responses and do not validate production credentials or live inventory contents.
 
+### 2.5 vcluster safety tests
+
+`tests/functional/vcluster_safety_test.py` runs a real `nmc_server` against a mock Kubernetes API with two NMC-managed namespaces, only one of which holds the requested StatefulSet. It checks that metrics no longer crash on a 404 namespace (the old handler freed the StatefulSet client twice), that resources and get-config use the right namespace, that get-config needs control and decodes the kubeconfig, that create needs control and refuses unmanaged namespaces, non-allowlisted images and invalid names, that a forbidden Role create fails and rolls back the namespace, and that the created Role has no wildcard or RBAC rules.
+
 ## 3. Build Validation
 
 ### 3.1 CLI build

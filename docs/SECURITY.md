@@ -112,6 +112,16 @@ IDs are persisted as Pod-template annotations for deduplication and audit.
 The status route is read-only and requires an authenticated kubeconfig; it
 reports readiness independently from request acceptance.
 
+### 2.5.1 vcluster
+
+vcluster mutations and `GET /vcluster/get-config/{id}` require
+`continuum:control`. Create validates names and namespaces as DNS-1123
+labels, refuses existing namespaces that Continuum did not create, allows only
+images listed in `NMC_VCLUSTER_ALLOWED_IMAGES` (default
+`ghcr.io/loft-sh/vcluster`), and binds a namespaced Role without wildcard or
+RBAC rules. Failed create steps return 502 and roll back a namespace created
+by the same request. See `VCLUSTER_IMPLEMENTATION_STATUS.md`.
+
 ### 2.6 Tracey network safety
 
 The server applies extra controls around Tracey status and control-plane communication:

@@ -22,62 +22,17 @@ namespace NMC {
                     return sendErrorResponse(res, 400, "Missing vcluster identifier.");
                 }
 
-                // Find the vcluster namespace and pods
-                genericClient_t *namespaceClient = getGenericClient("", "v1", "namespaces");
-                if (!namespaceClient) {
-                    return sendErrorResponse(res, 500, "Failed to create namespace client.");
+                // Locate the vcluster. The earlier loop freed the StatefulSet
+                // client twice whenever a namespace answered 404 (the generated
+                // client returns a body for every status but 401), corrupting
+                // the heap (NMC-G07).
+                LocatedVCluster located;
+                std::string locateError;
+                const int locateStatus = locateVCluster(id, located, locateError);
+                if (locateStatus != 200) {
+                    return sendErrorResponse(res, locateStatus, locateError);
                 }
-
-                char *ns_list_str = Generic_list(namespaceClient);
-                if (!ns_list_str) {
-                    genericClient_free(namespaceClient);
-                    return sendErrorResponse(res, 500, "Failed to list namespaces.");
-                }
-
-                auto ns_list = nlohmann::json::parse(ns_list_str);
-                free(ns_list_str);
-                genericClient_free(namespaceClient);
-
-                std::string target_namespace;
-                bool found = false;
-
-                // Find vcluster namespace
-                if (ns_list.contains("items") && ns_list["items"].is_array()) {
-                    for (const auto& ns : ns_list["items"]) {
-                        std::string ns_name = ns["metadata"].value("name", "");
-                        if (ns_name.find("vcluster") == std::string::npos) {
-                            continue;
-                        }
-
-                        // Check if this namespace contains our vcluster
-                        genericClient_t *stsClient = getGenericClient("apps", "v1", "statefulsets");
-                        if (!stsClient) continue;
-
-                        char *sts_read_str = Generic_readNamespacedResource(
-                            stsClient,
-                            (char*)ns_name.c_str(),
-                            (char*)id.c_str()
-                        );
-
-                        if (sts_read_str) {
-                            auto sts = nlohmann::json::parse(sts_read_str);
-                            free(sts_read_str);
-                            genericClient_free(stsClient);
-
-                            auto labels = sts["metadata"].value("labels", nlohmann::json::object());
-                            if (labels.value("vcluster.loft.sh/managed-by", "") == "nmc-server") {
-                                target_namespace = ns_name;
-                                found = true;
-                                break;
-                            }
-                        }
-                        genericClient_free(stsClient);
-                    }
-                }
-
-                if (!found) {
-                    return sendErrorResponse(res, 404, "VCluster '" + id + "' not found.");
-                }
+                const std::string target_namespace = located.namespaceName;
 
                 // Get pods in the namespace
                 genericClient_t *podClient = getGenericClient("", "v1", "pods");
@@ -324,57 +279,16 @@ namespace NMC {
                     return sendErrorResponse(res, 400, "Missing vcluster identifier.");
                 }
 
-                // Find vcluster namespace
-                genericClient_t *namespaceClient = getGenericClient("", "v1", "namespaces");
-                if (!namespaceClient) {
-                    return sendErrorResponse(res, 500, "Failed to create namespace client.");
+                // Locate the vcluster. Treating any non-null read as "found"
+                // returned the first *vcluster* namespace even when it answered
+                // 404 (NMC-G07).
+                LocatedVCluster located;
+                std::string locateError;
+                const int locateStatus = locateVCluster(id, located, locateError);
+                if (locateStatus != 200) {
+                    return sendErrorResponse(res, locateStatus, locateError);
                 }
-
-                char *ns_list_str = Generic_list(namespaceClient);
-                if (!ns_list_str) {
-                    genericClient_free(namespaceClient);
-                    return sendErrorResponse(res, 500, "Failed to list namespaces.");
-                }
-
-                auto ns_list = nlohmann::json::parse(ns_list_str);
-                free(ns_list_str);
-                genericClient_free(namespaceClient);
-
-                std::string target_namespace;
-                bool found = false;
-
-                // Find the vcluster namespace
-                if (ns_list.contains("items") && ns_list["items"].is_array()) {
-                    for (const auto& ns : ns_list["items"]) {
-                        std::string ns_name = ns["metadata"].value("name", "");
-                        if (ns_name.find("vcluster") == std::string::npos) {
-                            continue;
-                        }
-
-                        // Check if this namespace contains our vcluster
-                        genericClient_t *stsClient = getGenericClient("apps", "v1", "statefulsets");
-                        if (!stsClient) continue;
-
-                        char *sts_read_str = Generic_readNamespacedResource(
-                            stsClient,
-                            (char*)ns_name.c_str(),
-                            (char*)id.c_str()
-                        );
-
-                        if (sts_read_str) {
-                            free(sts_read_str);
-                            genericClient_free(stsClient);
-                            target_namespace = ns_name;
-                            found = true;
-                            break;
-                        }
-                        genericClient_free(stsClient);
-                    }
-                }
-
-                if (!found) {
-                    return sendErrorResponse(res, 404, "VCluster '" + id + "' not found.");
-                }
+                const std::string target_namespace = located.namespaceName;
 
                 // Get all resources in the namespace
                 nlohmann::json resources = {

@@ -294,70 +294,93 @@ namespace NMC::Server {
         });
 
         // --- VCluster Routes ---
+        // Path identifiers are interpolated into Kubernetes REST paths (and
+        // truncated by the generated client at 128 bytes), so every vcluster
+        // route with an identifier refuses anything but a DNS-1123 label
+        // (NMC-G06). Scope rules live in routeAccessRequirement.
+        const auto rejectInvalidVClusterId = [this](const httplib::Request& req, httplib::Response& res) {
+            if (req.matches.size() > 1 && !K8sHandlers::isDnsLabel(req.matches[1].str())) {
+                sendErrorResponse(res, 400, "Invalid vcluster identifier: expected a DNS-1123 label.");
+                return true;
+            }
+            return false;
+        };
         svr.Post("/vcluster/create", [this, guard](const httplib::Request& req, httplib::Response& res) {
             if (!guard(req, res)) return;
             k8sHandlers->handleCreateVCluster(req, res);
         });
-        svr.Delete(R"(/vcluster/delete/(.*))", [this, guard](const httplib::Request& req, httplib::Response& res) {
+        svr.Delete(R"(/vcluster/delete/(.*))", [this, guard, rejectInvalidVClusterId](const httplib::Request& req, httplib::Response& res) {
             if (!guard(req, res)) return;
+            if (rejectInvalidVClusterId(req, res)) return;
             k8sHandlers->handleDeleteVCluster(req, res);
         });
-        svr.Get(R"(/vcluster/get/(.*))", [this, guard](const httplib::Request& req, httplib::Response& res) {
+        svr.Get(R"(/vcluster/get/(.*))", [this, guard, rejectInvalidVClusterId](const httplib::Request& req, httplib::Response& res) {
             if (!guard(req, res)) return;
+            if (rejectInvalidVClusterId(req, res)) return;
             k8sHandlers->handleGetVCluster(req, res);
         });
         svr.Get("/vcluster/list", [this, guard](const httplib::Request& req, httplib::Response& res) {
             if (!guard(req, res)) return;
             k8sHandlers->handleListVClusters(req, res);
         });
-        svr.Get(R"(/vcluster/get-config/(.*))", [this, guard](const httplib::Request& req, httplib::Response& res) {
+        svr.Get(R"(/vcluster/get-config/(.*))", [this, guard, rejectInvalidVClusterId](const httplib::Request& req, httplib::Response& res) {
             if (!guard(req, res)) return;
+            if (rejectInvalidVClusterId(req, res)) return;
             k8sHandlers->handleGetVClusterKubeConfig(req, res);
         });
 
         // --- VCluster Lifecycle Routes ---
-        svr.Post(R"(/vcluster/pause/(.*))", [this, guard](const httplib::Request& req, httplib::Response& res) {
+        svr.Post(R"(/vcluster/pause/(.*))", [this, guard, rejectInvalidVClusterId](const httplib::Request& req, httplib::Response& res) {
             if (!guard(req, res)) return;
+            if (rejectInvalidVClusterId(req, res)) return;
             k8sHandlers->handlePauseVCluster(req, res);
         });
-        svr.Post(R"(/vcluster/resume/(.*))", [this, guard](const httplib::Request& req, httplib::Response& res) {
+        svr.Post(R"(/vcluster/resume/(.*))", [this, guard, rejectInvalidVClusterId](const httplib::Request& req, httplib::Response& res) {
             if (!guard(req, res)) return;
+            if (rejectInvalidVClusterId(req, res)) return;
             k8sHandlers->handleResumeVCluster(req, res);
         });
-        svr.Post(R"(/vcluster/backup/(.*))", [this, guard](const httplib::Request& req, httplib::Response& res) {
+        svr.Post(R"(/vcluster/backup/(.*))", [this, guard, rejectInvalidVClusterId](const httplib::Request& req, httplib::Response& res) {
             if (!guard(req, res)) return;
+            if (rejectInvalidVClusterId(req, res)) return;
             k8sHandlers->handleBackupVCluster(req, res);
         });
         svr.Post("/vcluster/restore", [this, guard](const httplib::Request& req, httplib::Response& res) {
             if (!guard(req, res)) return;
             k8sHandlers->handleRestoreVCluster(req, res);
         });
-        svr.Post(R"(/vcluster/upgrade/(.*))", [this, guard](const httplib::Request& req, httplib::Response& res) {
+        svr.Post(R"(/vcluster/upgrade/(.*))", [this, guard, rejectInvalidVClusterId](const httplib::Request& req, httplib::Response& res) {
             if (!guard(req, res)) return;
+            if (rejectInvalidVClusterId(req, res)) return;
             k8sHandlers->handleUpgradeVCluster(req, res);
         });
 
         // --- VCluster Configuration Routes ---
-        svr.Get(R"(/vcluster/config/(.*))", [this, guard](const httplib::Request& req, httplib::Response& res) {
+        svr.Get(R"(/vcluster/config/(.*))", [this, guard, rejectInvalidVClusterId](const httplib::Request& req, httplib::Response& res) {
             if (!guard(req, res)) return;
+            if (rejectInvalidVClusterId(req, res)) return;
             k8sHandlers->handleGetVClusterConfig(req, res);
         });
-        svr.Put(R"(/vcluster/config/(.*))", [this, guard](const httplib::Request& req, httplib::Response& res) {
+        svr.Put(R"(/vcluster/config/(.*))", [this, guard, rejectInvalidVClusterId](const httplib::Request& req, httplib::Response& res) {
             if (!guard(req, res)) return;
+            if (rejectInvalidVClusterId(req, res)) return;
             k8sHandlers->handleUpdateVClusterConfig(req, res);
         });
 
         // --- VCluster Monitoring Routes ---
-        svr.Get(R"(/vcluster/metrics/(.*))", [this, guard](const httplib::Request& req, httplib::Response& res) {
+        svr.Get(R"(/vcluster/metrics/(.*))", [this, guard, rejectInvalidVClusterId](const httplib::Request& req, httplib::Response& res) {
             if (!guard(req, res)) return;
+            if (rejectInvalidVClusterId(req, res)) return;
             k8sHandlers->handleGetVClusterMetrics(req, res);
         });
-        svr.Get(R"(/vcluster/health/(.*))", [this, guard](const httplib::Request& req, httplib::Response& res) {
+        svr.Get(R"(/vcluster/health/(.*))", [this, guard, rejectInvalidVClusterId](const httplib::Request& req, httplib::Response& res) {
             if (!guard(req, res)) return;
+            if (rejectInvalidVClusterId(req, res)) return;
             k8sHandlers->handleGetVClusterHealth(req, res);
         });
-        svr.Get(R"(/vcluster/resources/(.*))", [this, guard](const httplib::Request& req, httplib::Response& res) {
+        svr.Get(R"(/vcluster/resources/(.*))", [this, guard, rejectInvalidVClusterId](const httplib::Request& req, httplib::Response& res) {
             if (!guard(req, res)) return;
+            if (rejectInvalidVClusterId(req, res)) return;
             k8sHandlers->handleGetVClusterResources(req, res);
         });
 
