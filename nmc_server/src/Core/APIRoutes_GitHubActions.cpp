@@ -407,11 +407,11 @@ namespace NMC::Server {
             return actor.empty() ? std::string("authenticated-client") : actor;
         };
         const std::string token = extractAuthToken(req);
+        if (matchesStaticToken(token)) return "nmc-static-admin-service-token";
         Json claims;
         if (validateCentralAuthToken(token, &claims) == CentralAuthValidationStatus::authenticated) {
             return cleanActor(claims.value("user", claims.value("sub", std::string("authenticated-user"))));
         }
-        if (!authToken.empty() && token == authToken) return "nmc-static-admin-service-token";
         if (oidcValidator) {
             std::string error;
             if (oidcValidator->validateToken(token, error, &claims)) {

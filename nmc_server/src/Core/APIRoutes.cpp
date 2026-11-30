@@ -81,6 +81,26 @@ namespace NMC::Server {
                 envOr("NMC_CENTRAL_AUTH_TLS_VERIFY", "NM_CENTRAL_AUTH_TLS_VERIFY"),
                 true
         );
+        centralAuthNegativeCacheTtlMs = parseInt64Value(
+                envOr("NMC_CENTRAL_AUTH_NEGATIVE_CACHE_TTL_MS", "NM_CENTRAL_AUTH_NEGATIVE_CACHE_TTL_MS"),
+                15'000,
+                1'000,
+                600'000
+        );
+        centralAuthMaxInflight = static_cast<size_t>(parseInt64Value(
+                envOr("NMC_CENTRAL_AUTH_MAX_INFLIGHT", "NM_CENTRAL_AUTH_MAX_INFLIGHT"),
+                32,
+                1,
+                1024
+        ));
+        const auto centralAuthCacheEntries = static_cast<size_t>(parseInt64Value(
+                envOr("NMC_CENTRAL_AUTH_CACHE_MAX_ENTRIES", "NM_CENTRAL_AUTH_CACHE_MAX_ENTRIES"),
+                4096,
+                64,
+                1'000'000
+        ));
+        centralAuthAcceptedCache.setCapacity(centralAuthCacheEntries);
+        centralAuthRefusedCache.setCapacity(centralAuthCacheEntries);
 
         if (authMode == "off") {
             authRequired = false;
@@ -162,7 +182,12 @@ namespace NMC::Server {
         traceyDiscoveryEnabled = parseBoolValue(envOr("NMC_TRACEY_DISCOVERY_ENABLED", "NM_TRACEY_DISCOVERY_ENABLED"), true);
         traceyAllowPublicAddr = parseBoolValue(envOr("NMC_TRACEY_ALLOW_PUBLIC_ADDR", "NM_TRACEY_ALLOW_PUBLIC_ADDR"), false);
         traceyTlsVerify = parseBoolValue(envOr("NMC_TRACEY_TLS_VERIFY", "NM_TRACEY_TLS_VERIFY"), true);
-        traceyRequireSignature = parseBoolValue(envOr("NMC_TRACEY_REQUIRE_SIGNATURE", "NM_TRACEY_REQUIRE_SIGNATURE"), false);
+        // Discovery announcements must carry a keyed BLAKE3 signature that
+        // verifies against NMC_TRACEY_DISCOVERY_SHARED_KEYS (NMC-G02). Only an
+        // explicit NMC_TRACEY_REQUIRE_SIGNATURE=false accepts unsigned
+        // announcements, and even then they are display-only: they never make
+        // a status address trusted, so they never receive the bearer token.
+        traceyRequireSignature = parseBoolValue(envOr("NMC_TRACEY_REQUIRE_SIGNATURE", "NM_TRACEY_REQUIRE_SIGNATURE"), true);
         traceyRequirementGraceSeconds = parseInt64Value(
                 envOr("NMC_TRACEY_REQUIREMENT_GRACE_SECONDS", "NM_TRACEY_REQUIREMENT_GRACE_SECONDS"),
                 300,
@@ -221,6 +246,64 @@ namespace NMC::Server {
         ));
         const char* traceyStatusTokenEnv = envOr("NMC_TRACEY_STATUS_BEARER_TOKEN", "NM_TRACEY_STATUS_BEARER_TOKEN");
         traceyStatusBearerToken = traceyStatusTokenEnv ? trim(traceyStatusTokenEnv) : "";
+
+        // Trusted discovery keys: the same value as Tracey's
+        // discovery.shared_key. A list (or a key file) allows rotation.
+        if (const char* keyList = envOr("NMC_TRACEY_DISCOVERY_SHARED_KEYS", "NM_TRACEY_DISCOVERY_SHARED_KEYS")) {
+            traceyDiscoveryKeyring.addSharedKeys(keyList);
+        }
+        if (const char* singleKey = envOr("NMC_TRACEY_DISCOVERY_SHARED_KEY", "NM_TRACEY_DISCOVERY_SHARED_KEY")) {
+            const std::string trimmedKey = trim(singleKey);
+            if (!trimmedKey.empty()) {
+                traceyDiscoveryKeyring.addSharedKey(trimmedKey);
+            }
+        }
+        if (const char* keyFile = envOr("NMC_TRACEY_DISCOVERY_SHARED_KEY_FILE", "NM_TRACEY_DISCOVERY_SHARED_KEY_FILE")) {
+            const std::string keyFilePath = trim(keyFile);
+            std::string keyFileError;
+            if (!keyFilePath.empty() && !traceyDiscoveryKeyring.addKeyFile(keyFilePath, keyFileError)) {
+                std::cerr << "[WARN] " << keyFileError << "; Tracey discovery keys from that file are not loaded." << std::endl;
+            }
+        }
+
+        // The status bearer token only goes to trusted status addresses whose
+        // resolved addresses are all inside these blocks. The default is
+        // loopback only (the local Tracey sidecar); fleet subnets must be
+        // listed explicitly.
+        const char* bearerCidrsEnv = envOr("NMC_TRACEY_STATUS_BEARER_CIDRS", "NM_TRACEY_STATUS_BEARER_CIDRS");
+        const std::string bearerCidrSpec = bearerCidrsEnv ? std::string(bearerCidrsEnv) : std::string("127.0.0.0/8,::1/128");
+        std::string bearerCidrError;
+        if (!traceyStatusBearerCidrs.parse(bearerCidrSpec, bearerCidrError)) {
+            std::cerr << "[ERROR] Invalid NMC_TRACEY_STATUS_BEARER_CIDRS (" << bearerCidrError
+                      << "); the Tracey status bearer token will not be sent to any agent." << std::endl;
+            traceyStatusBearerCidrs = NetSecurity::CidrAllowlist{};
+        }
+        if (!traceyStatusBearerToken.empty() && traceyStatusBearerCidrs.empty()) {
+            std::cerr << "[WARN] NMC_TRACEY_STATUS_BEARER_TOKEN is set but NMC_TRACEY_STATUS_BEARER_CIDRS is empty; "
+                         "the token will not be sent." << std::endl;
+        }
+        traceyMaxAgents = static_cast<size_t>(parseInt64Value(
+                envOr("NMC_TRACEY_MAX_AGENTS", "NM_TRACEY_MAX_AGENTS"),
+                2048,
+                16,
+                100000
+        ));
+        traceyStatusMaxBodyBytes = static_cast<size_t>(parseInt64Value(
+                envOr("NMC_TRACEY_STATUS_MAX_BODY_BYTES", "NM_TRACEY_STATUS_MAX_BODY_BYTES"),
+                1048576,
+                4096,
+                67108864
+        ));
+        if (traceyDiscoveryKeyring.refusedPublicKeys() > 0) {
+            std::cerr << "[WARN] Ignored the public development Tracey discovery key; configure a private fleet key "
+                         "in NMC_TRACEY_DISCOVERY_SHARED_KEYS." << std::endl;
+        }
+        if (traceyDiscoveryEnabled && traceyRequireSignature && traceyDiscoveryKeyring.empty()) {
+            traceyDiscoveryInactiveReason =
+                    "No trusted discovery key is configured (NMC_TRACEY_DISCOVERY_SHARED_KEYS); "
+                    "the UDP listener is not bound. Status polling of registered agents continues.";
+            std::cerr << "[WARN] " << traceyDiscoveryInactiveReason << std::endl;
+        }
 
         const char* serverStateRootEnv = envOr("NMC_SERVER_STATE_ROOT", "NM_SERVER_STATE_ROOT");
         if (!serverStateRootEnv) {

@@ -5,6 +5,8 @@
 #include "Utils.h"
 #include "VersionCheck.h"
 
+#include <openssl/sha.h>
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -632,6 +634,10 @@ namespace NMC::Server {
         };
     }
 
+    bool APIRoutes::matchesStaticToken(const std::string& token) const {
+        return !authToken.empty() && !token.empty() && NetSecurity::constantTimeEquals(token, authToken);
+    }
+
     APIRoutes::CentralAuthValidationStatus APIRoutes::validateCentralAuthToken(
             const std::string& token,
             nlohmann::json* claimsOut) const {
@@ -643,30 +649,52 @@ namespace NMC::Server {
             return CentralAuthValidationStatus::unavailable;
         }
 
+        // Cache and in-flight bookkeeping use a digest so raw bearer tokens
+        // are not kept as long-lived map keys.
+        std::string cacheKey;
+        {
+            unsigned char digest[SHA256_DIGEST_LENGTH];
+            SHA256(reinterpret_cast<const unsigned char*>(trimmedToken.data()), trimmedToken.size(), digest);
+            cacheKey.assign(reinterpret_cast<const char*>(digest), sizeof(digest));
+        }
+
+        // Waiters for a lookup that is already in flight give up after the
+        // lookup's own worst case, so a hung lookup cannot park them forever.
+        const auto waitDeadline = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(centralAuthTimeoutMs * 3 + 1000);
         std::unique_lock<std::mutex> cacheLock(centralAuthCacheMutex);
         while (true) {
             const int64_t nowMs = nowEpochMs();
-            auto cached = centralAuthTokenCache.find(trimmedToken);
-            if (cached != centralAuthTokenCache.end()) {
-                if (cached->second.expiresAtMs > nowMs) {
-                    if (cached->second.status == CentralAuthValidationStatus::authenticated && claimsOut) {
-                        *claimsOut = centralAuthClaimsJson(cached->second);
+            for (auto* cache : {&centralAuthAcceptedCache, &centralAuthRefusedCache}) {
+                if (const auto cached = cache->get(cacheKey)) {
+                    if (cached->expiresAtMs > nowMs) {
+                        if (cached->status == CentralAuthValidationStatus::authenticated && claimsOut) {
+                            *claimsOut = centralAuthClaimsJson(*cached);
+                        }
+                        return cached->status;
                     }
-                    return cached->second.status;
+                    cache->erase(cacheKey);
                 }
-                centralAuthTokenCache.erase(cached);
             }
 
-            if (centralAuthTokensInFlight.find(trimmedToken) == centralAuthTokensInFlight.end()) {
-                centralAuthTokensInFlight.insert(trimmedToken);
+            if (centralAuthTokensInFlight.find(cacheKey) == centralAuthTokensInFlight.end()) {
+                if (centralAuthTokensInFlight.size() >= centralAuthMaxInflight) {
+                    // Many distinct unknown tokens at once: refuse quickly
+                    // rather than open one more connection to Customers each.
+                    return CentralAuthValidationStatus::unavailable;
+                }
+                centralAuthTokensInFlight.insert(cacheKey);
                 break;
             }
 
             // Dashboard refreshes fan out several requests with the same token.
             // Share one central-auth lookup instead of stampeding the auth service.
-            centralAuthCacheChanged.wait(cacheLock, [&]() {
-                return centralAuthTokensInFlight.find(trimmedToken) == centralAuthTokensInFlight.end();
+            const bool released = centralAuthCacheChanged.wait_until(cacheLock, waitDeadline, [&]() {
+                return centralAuthTokensInFlight.find(cacheKey) == centralAuthTokensInFlight.end();
             });
+            if (!released) {
+                return CentralAuthValidationStatus::unavailable;
+            }
         }
         cacheLock.unlock();
 
@@ -682,14 +710,26 @@ namespace NMC::Server {
                         {"Authorization", "Bearer " + trimmedToken}
                 };
 
+                // cpp-httplib resolves names with a blocking getaddrinfo and
+                // no deadline (the resolver default is 5 s per attempt).
+                // Resolve here with the lookup's own deadline and pin the
+                // connection to the result.
+                const auto resolved = NetSecurity::resolveHost(
+                        endpoint.host, static_cast<int>(std::min<int64_t>(centralAuthTimeoutMs, 3000)));
+                const bool pinHost = resolved.ok && !NetSecurity::isIpLiteral(endpoint.host);
                 httplib::Result result;
-                if (endpoint.https) {
+                if (!resolved.ok) {
+                    // Leave validation as unavailable (503), never a refusal.
+                } else if (endpoint.https) {
 #ifdef CPPHTTPLIB_OPENSSL_SUPPORT
                     httplib::SSLClient client(endpoint.host, endpoint.port);
                     client.enable_server_certificate_verification(centralAuthTlsVerify);
                     client.set_connection_timeout(timeoutSec);
                     client.set_read_timeout(timeoutSec);
                     client.set_write_timeout(timeoutSec);
+                    if (pinHost) {
+                        client.set_hostname_addr_map({{endpoint.host, resolved.addresses.front()}});
+                    }
                     result = client.Get(sessionPath.c_str(), headers);
 #else
                     // Without TLS support, fail closed while preserving the
@@ -700,9 +740,11 @@ namespace NMC::Server {
                     client.set_connection_timeout(timeoutSec);
                     client.set_read_timeout(timeoutSec);
                     client.set_write_timeout(timeoutSec);
+                    if (pinHost) {
+                        client.set_hostname_addr_map({{endpoint.host, resolved.addresses.front()}});
+                    }
                     result = client.Get(sessionPath.c_str(), headers);
                 }
-
                 if (result && (result->status == 401 || result->status == 403)) {
                     validation = CentralAuthValidationStatus::unauthenticated;
                 } else if (result && result->status == 200 && !result->body.empty()) {
@@ -752,16 +794,19 @@ namespace NMC::Server {
         const int64_t cacheTtlMs = cacheEntry.authenticated
                 ? centralAuthCacheTtlMs
                 : validation == CentralAuthValidationStatus::unauthenticated
-                        ? std::min<int64_t>(centralAuthCacheTtlMs, 2000)
+                        ? centralAuthNegativeCacheTtlMs
                         : std::min<int64_t>(centralAuthCacheTtlMs, 1000);
         cacheEntry.expiresAtMs = nowEpochMs() + cacheTtlMs;
         {
             std::lock_guard<std::mutex> lock(centralAuthCacheMutex);
-            if (centralAuthTokenCache.size() > 1024) {
-                centralAuthTokenCache.clear();
+            if (cacheEntry.authenticated) {
+                centralAuthRefusedCache.erase(cacheKey);
+                centralAuthAcceptedCache.put(cacheKey, cacheEntry);
+            } else {
+                centralAuthAcceptedCache.erase(cacheKey);
+                centralAuthRefusedCache.put(cacheKey, cacheEntry);
             }
-            centralAuthTokenCache[trimmedToken] = cacheEntry;
-            centralAuthTokensInFlight.erase(trimmedToken);
+            centralAuthTokensInFlight.erase(cacheKey);
         }
         centralAuthCacheChanged.notify_all();
 
@@ -840,16 +885,18 @@ namespace NMC::Server {
         const std::string token = extractAuthToken(req);
         nlohmann::json claims;
         CentralAuthValidationStatus tokenValidation = CentralAuthValidationStatus::unauthenticated;
+        if (matchesStaticToken(token)) {
+            // The static admin token is checked locally first so it never
+            // costs a central-auth round trip (NMC-G04).
+            res.status = 200;
+            res.set_content(serviceTokenClaims().dump(), "application/json");
+            return;
+        }
         if (authMode == "token") {
             tokenValidation = validateCentralAuthToken(token, &claims);
             if (tokenValidation == CentralAuthValidationStatus::authenticated) {
                 res.status = 200;
                 res.set_content(claims.dump(), "application/json");
-                return;
-            }
-            if (!token.empty() && !authToken.empty() && token == authToken) {
-                res.status = 200;
-                res.set_content(serviceTokenClaims().dump(), "application/json");
                 return;
             }
         } else if (authMode == "oidc") {
@@ -864,11 +911,6 @@ namespace NMC::Server {
                 res.set_content(normalizedClaims.dump(), "application/json");
                 return;
             }
-        }
-        if (!token.empty() && !authToken.empty() && token == authToken) {
-            res.status = 200;
-            res.set_content(serviceTokenClaims().dump(), "application/json");
-            return;
         }
         if (authMode == "token" && !token.empty()
             && tokenValidation == CentralAuthValidationStatus::unavailable) {
@@ -886,17 +928,19 @@ namespace NMC::Server {
         }
         if (authMode == "token") {
             const std::string token = extractAuthToken(req);
-            nlohmann::json claims;
-            const auto validation = validateCentralAuthToken(token, &claims);
-            if (validation == CentralAuthValidationStatus::authenticated) {
-                if (!claimsAllowRoute(claims, req)) {
+            // Static token first, in constant time: observers and Conductor
+            // use it on every call and must never wait on Customers (NMC-G04).
+            if (matchesStaticToken(token)) {
+                if (!claimsAllowRoute(serviceTokenClaims(), req)) {
                     sendErrorResponse(res, 403, "Forbidden.");
                     return false;
                 }
                 return true;
             }
-            if (!token.empty() && !authToken.empty() && token == authToken) {
-                if (!claimsAllowRoute(serviceTokenClaims(), req)) {
+            nlohmann::json claims;
+            const auto validation = validateCentralAuthToken(token, &claims);
+            if (validation == CentralAuthValidationStatus::authenticated) {
+                if (!claimsAllowRoute(claims, req)) {
                     sendErrorResponse(res, 403, "Forbidden.");
                     return false;
                 }

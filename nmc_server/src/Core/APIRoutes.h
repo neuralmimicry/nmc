@@ -28,7 +28,10 @@
 #include "OIDCValidator.h"
 #include "ProviderComputeJobManager.h"
 #include "ServerStateStore.h"
+#include "BoundedLruCache.h"
+#include "NetSecurity.h"
 #include "TraceyCVEIntel.h"
+#include "TraceyDiscoveryAuth.h"
 #include "TraceyStateStore.h"
 
 // Forward declaration for K8sHandlers to avoid circular includes
@@ -98,7 +101,22 @@ namespace NMC::Server {
             int queryFailures{0};
             bool stale{false};
             bool statusReachable{false};
+            /// The last discovery announcement carried a signature field.
             bool signaturePresent{false};
+            /// The last discovery announcement's signature verified against
+            /// a configured trusted key (NMC_TRACEY_DISCOVERY_SHARED_KEYS).
+            bool signatureVerified{false};
+            /// statusAddr came from a trusted source: a verified announcement,
+            /// an authenticated heartbeat, operator provisioning/bootstrap
+            /// config, or a peer hint returned by a trusted agent. Only a
+            /// trusted address can receive the Tracey status bearer token,
+            /// and an untrusted source can never replace a trusted address.
+            bool statusAddrTrusted{false};
+            /// Which source last set statusAddr (for status output and audit).
+            std::string statusAddrOrigin;
+            /// ts_ms of the newest verified announcement; older or equal
+            /// timestamps are replays and are dropped.
+            int64_t lastAnnouncementTsMs{0};
             bool coordinator{false};
             int64_t coordinatorEpoch{0};
             int64_t score{0};
@@ -234,6 +252,24 @@ namespace NMC::Server {
         size_t traceyAgentLogMaxEntries;
         size_t aiLabReportMaxEntries;
         std::string traceyStatusBearerToken;
+        /// Trusted Tracey discovery keys; announcements must verify against
+        /// one of them (see TraceyDiscoveryAuth.h).
+        TraceyDiscovery::Keyring traceyDiscoveryKeyring;
+        /// Destinations that may receive traceyStatusBearerToken. Every
+        /// resolved address of a trusted status endpoint must fall inside it.
+        NetSecurity::CidrAllowlist traceyStatusBearerCidrs;
+        /// Upper bound on tracked agents created by discovery or peer hints.
+        size_t traceyMaxAgents{2048};
+        /// Upper bound on a Tracey status/control/deep-dive response body.
+        size_t traceyStatusMaxBodyBytes{1048576};
+        /// Why the discovery listener is not running ("" when it is).
+        std::string traceyDiscoveryInactiveReason;
+        /// Counters for refused announcements, exposed in Tracey status.
+        std::atomic<uint64_t> traceyDiscoveryRejectedSignature{0};
+        std::atomic<uint64_t> traceyDiscoveryRejectedMalformed{0};
+        std::atomic<uint64_t> traceyDiscoveryRejectedReplay{0};
+        std::atomic<uint64_t> traceyDiscoveryRejectedCapacity{0};
+        std::atomic<int64_t> traceyDiscoveryLastRejectLogMs{0};
         std::string traceyLocalAgentId;
         std::thread traceyDiscoveryThread;
         std::atomic<bool> stopTraceyDiscovery;
@@ -276,9 +312,21 @@ namespace NMC::Server {
         std::string centralAuthSessionUrl;
         std::string centralAuthLoginUrl;
         int64_t centralAuthCacheTtlMs{15000};
+        /// How long a token Customers refused (401/403) stays refused locally
+        /// (NMC_CENTRAL_AUTH_NEGATIVE_CACHE_TTL_MS).
+        int64_t centralAuthNegativeCacheTtlMs{15000};
         int64_t centralAuthTimeoutMs{3000};
         bool centralAuthTlsVerify{true};
-        mutable std::unordered_map<std::string, CentralAuthCacheEntry> centralAuthTokenCache;
+        /// Distinct tokens that may be looked up at once
+        /// (NMC_CENTRAL_AUTH_MAX_INFLIGHT); beyond it callers get 503 at once
+        /// instead of each opening another connection to Customers.
+        size_t centralAuthMaxInflight{32};
+        /// Accepted and refused lookups are cached separately, keyed by the
+        /// SHA-256 of the token, each with an LRU bound
+        /// (NMC_CENTRAL_AUTH_CACHE_MAX_ENTRIES): random tokens can only churn
+        /// the refused cache and can never evict a valid session.
+        mutable BoundedLruCache<CentralAuthCacheEntry> centralAuthAcceptedCache{4096};
+        mutable BoundedLruCache<CentralAuthCacheEntry> centralAuthRefusedCache{4096};
         mutable std::unordered_set<std::string> centralAuthTokensInFlight;
         mutable std::mutex centralAuthCacheMutex;
         mutable std::condition_variable centralAuthCacheChanged;
@@ -314,6 +362,8 @@ namespace NMC::Server {
         bool shouldLogBody(const std::string& path) const;
         std::string redactBody(const std::string& body) const;
         std::string extractAuthToken(const httplib::Request& req) const;
+        /// Constant-time comparison with NMC_AUTH_TOKEN (false when unset).
+        bool matchesStaticToken(const std::string& token) const;
         nlohmann::json centralAuthClaimsJson(const CentralAuthCacheEntry& entry) const;
         CentralAuthValidationStatus validateCentralAuthToken(const std::string& token, nlohmann::json* claimsOut = nullptr) const;
         void registerDocsAndAuthRoutes(httplib::Server& svr, const RouteGuard& guard);
@@ -440,8 +490,43 @@ namespace NMC::Server {
                                               int64_t receivedAtMs);
         void pollAarnnOrchestratorStatus(const std::string& mapKey, const std::string& grpcUrl, int64_t nowMs);
         void markAarnnStaleOrchestrators(int64_t nowMs);
-        void ingestTraceyDiscoveryAnnouncement(const nlohmann::json& payload, const std::string& senderAddress, int64_t receivedAtMs);
-        void pollTraceyStatus(const std::string& agentId, const std::string& statusAddr, int64_t nowMs);
+        /// Entry point for one UDP datagram: parses it and, unless signature
+        /// enforcement was explicitly disabled, verifies its keyed BLAKE3
+        /// signature before anything is stored. Refused datagrams only bump
+        /// counters and a rate-limited log line.
+        void ingestTraceyDiscoveryDatagram(std::string_view datagram, const std::string& senderAddress, int64_t receivedAtMs);
+        /// Applies an announcement. @p verified is true only for payloads
+        /// whose signature verified; an unverified payload never replaces a
+        /// trusted status address and never makes an address trusted.
+        void ingestTraceyDiscoveryAnnouncement(const nlohmann::json& payload,
+                                               const std::string& senderAddress,
+                                               int64_t receivedAtMs,
+                                               bool verified);
+        void pollTraceyStatus(const std::string& agentId, const std::string& statusAddr, bool statusAddrTrusted, int64_t nowMs);
+        /// Outcome of one bounded request to a Tracey agent endpoint.
+        struct TraceyHttpResult {
+            bool transportOk{false};
+            std::string error;
+            int status{0};
+            std::string body;
+            bool truncated{false};
+            bool credentialAttached{false};
+            std::string credentialNote;
+        };
+        /// Sends one request to a Tracey agent. The status bearer token is
+        /// attached only when @p statusAddrTrusted is true and every resolved
+        /// address of the endpoint lies inside NMC_TRACEY_STATUS_BEARER_CIDRS;
+        /// the connection is then pinned to the checked address so DNS cannot
+        /// be rebound between the check and the connect. The response body is
+        /// capped at traceyStatusMaxBodyBytes.
+        /// @p statusAddr is the agent's normalised status endpoint and
+        /// @p path the full request path built from it.
+        TraceyHttpResult sendTraceyAgentRequest(const std::string& statusAddr,
+                                                const std::string& method,
+                                                const std::string& path,
+                                                httplib::Headers headers,
+                                                const std::string& body,
+                                                bool statusAddrTrusted) const;
         void markTraceyStaleAgents(int64_t nowMs);
         void appendTraceyStatusSampleLocked(const TraceyAgent& agent, int64_t tsMs, const std::string& source);
         void appendTraceyProbeWatchLogsLocked(TraceyAgent& agent, int64_t nowMs);

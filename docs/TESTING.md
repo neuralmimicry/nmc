@@ -89,6 +89,16 @@ Covered behaviours:
 
 This harness starts a real `nmc_server` process, points it at local mock HTTP dependencies, and validates the shared `service_access` contract end to end without requiring a live Kubernetes cluster.
 
+### 2.3.1 Tracey discovery trust tests
+
+- `tests/unit/tracey_discovery_auth_test.cpp` (CMake target `nmc_tracey_discovery_auth_test`, built with the server unless `-DNMC_SERVER_BUILD_TESTS=OFF`). It checks the BLAKE3 known-answer vectors, verifies announcements serialised and signed by Tracey's own code path (the fixtures were produced with the Rust `blake3` crate and `serde_json`), and refuses wrong keys, a redirected `status_addr`, tampered nested advertisements, re-formatted JSON, a downgrade to the legacy format, duplicate keys, a missing signature and trailing data. It also covers the bearer CIDR allowlist and address pinning.
+- `tests/functional/tracey_discovery_security_test.py` runs a real `nmc_server` with discovery enabled and two mock Tracey status endpoints, one inside and one outside `NMC_TRACEY_STATUS_BEARER_CIDRS`. Forged, unsigned, wrong-key and replayed datagrams never create an agent or cause a request; a forged redirect cannot move a verified agent; the bearer token reaches only the allowlisted endpoint; and with no trusted key the UDP listener stays unbound. `tests/functional/blake3_reference.py` is a pure-Python BLAKE3 used only to sign the test datagrams.
+
+### 2.3.2 Central-auth cache tests
+
+- `tests/unit/bounded_lru_cache_test.cpp` (CMake target `nmc_bounded_lru_cache_test`) checks LRU eviction and that a flood of refused tokens cannot evict an accepted session.
+- `test_static_admin_token_never_waits_on_central_auth` in `server_authz_integration_test.py` makes Customers slow and asserts that static-token requests trigger no central-auth lookup.
+
 ### 2.4 Continuum dashboard browser safety tests
 
 Location: `tests/functional/`

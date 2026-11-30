@@ -1909,6 +1909,31 @@ def test_auth_session_supports_static_admin_token(server: NmcServerProcess) -> N
     assert_true(continuum.get("can_control") is True, "static admin token should resolve continuum control access")
 
 
+def test_static_admin_token_never_waits_on_central_auth(
+    server: NmcServerProcess,
+    backend: MockBackend,
+) -> None:
+    """NMC-G04: the static token is checked locally before Customers is asked."""
+    # Let any cached central-auth verdict from earlier tests expire (the
+    # harness cache TTL is 1 s) so a lookup would be visible here.
+    time.sleep(1.2)
+    before = backend.count_requests("/api/session")
+    backend.set_central_auth_response(status=200, delay_seconds=0.8)
+    try:
+        started = time.monotonic()
+        for path in ("/auth/session", "/tracey/agents", "/tracey/fleet", "/auth/session"):
+            status, _payload = request_json(server.base_url, "GET", path, token=STATIC_ADMIN_TOKEN)
+            assert_true(status == 200, f"static admin token should authorise {path}, got {status}")
+        elapsed = time.monotonic() - started
+    finally:
+        backend.set_central_auth_response(status=200)
+    assert_true(
+        backend.count_requests("/api/session") == before,
+        "static admin token requests must not trigger central-auth lookups",
+    )
+    assert_true(elapsed < 3.0, f"static admin token requests waited on central auth ({elapsed:.2f}s)")
+
+
 def test_central_auth_parallel_requests_share_one_validation(
     server: NmcServerProcess,
     backend: MockBackend,
@@ -5708,6 +5733,7 @@ fi
         test_auth_session_preserves_service_account_groups(server)
         test_auth_session_supports_static_admin_token(server)
         test_docs_routes_are_uncached_and_base_path_aware(server)
+        test_static_admin_token_never_waits_on_central_auth(server, backend)
         test_central_auth_parallel_requests_share_one_validation(server, backend)
         test_central_auth_outage_returns_503_and_invalid_token_stays_401(server, backend)
         test_continuum_route_authorisation(server, backend)
