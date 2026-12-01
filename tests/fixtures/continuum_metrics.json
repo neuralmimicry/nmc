@@ -1,0 +1,7 @@
+{
+  "test_name": "continuum_trend_correction",
+  "status": "passed",
+  "metrics": {
+    "avg_network_queue_pressure": 0.25
+  }
+}
