@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {assess, allowedByHistory, Watchdog, Journal, unwrap, validateConfig, requestFor, collect, recoveryHost, traceyAgent} from '../../scripts/availability-watchdog.mjs';
+import {assess, allowedByHistory, Watchdog, Journal, unwrap, validateConfig, requestFor, collect, recoveryHost, traceyAgent, tcpErrorState} from '../../scripts/availability-watchdog.mjs';
 import {BootJournal} from '../../scripts/host-boot-journal.mjs';
 const stamp = Date.now();
 const observed = value => ({value, observed_at_unix_ms: stamp});
@@ -218,4 +218,16 @@ test('a timed-out action stays fenced but sustained later recovery automatically
  const w=new Watchdog(c,j,async()=>assert.fail('ambiguous actions must never be retried'),collector,()=>stamp);
  for(let i=0;i<3;i++)assert.equal((await w.tick()).action,'reconcile');
  assert.equal(j.records.at(-1).phase,'recovered');
+});
+
+test('a dead host on the local segment counts as unreachable, not unknown', () => {
+  // Once ARP for a dead host fails, connects return EHOSTUNREACH at once
+  // instead of timing out; treating that as unknown stalled qc01's streak.
+  assert.equal(tcpErrorState('EHOSTUNREACH'), 'unreachable');
+  assert.equal(tcpErrorState('EHOSTDOWN'), 'unreachable');
+  assert.equal(tcpErrorState('ETIMEDOUT'), 'unreachable');
+  assert.equal(tcpErrorState('ECONNREFUSED'), 'reachable');
+  assert.equal(tcpErrorState('ENETUNREACH'), 'unknown');
+  assert.equal(tcpErrorState('ECONNRESET'), 'unknown');
+  assert.equal(tcpErrorState(undefined), 'unknown');
 });

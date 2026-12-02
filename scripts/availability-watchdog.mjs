@@ -61,6 +61,16 @@ export function recoveryHost(inv, id, kubernetes) {
   });
   return {device_id: id, controller_id: b.id, ...(kubernetes ? {node: id} : {tracey_agent: `tracey-${id}`}), address: d.addresses[0], port: 22, controller_endpoint: b.endpoint, controller_mac: b.mac_address, dependencies};
 }
+// A refused connection proves the host's network stack answers. A timeout is
+// proof it does not, and so is the kernel's "no route to host" (EHOSTUNREACH,
+// or EHOSTDOWN): on the local segment that is what a connect returns once ARP
+// for a dead host has failed, and it then fails at once instead of timing out.
+// ENETUNREACH stays inconclusive, since it describes this host's own routing.
+export function tcpErrorState(code) {
+  if (code === 'ECONNREFUSED') return 'reachable';
+  if (code === 'ETIMEDOUT' || code === 'EHOSTUNREACH' || code === 'EHOSTDOWN') return 'unreachable';
+  return 'unknown';
+}
 export async function tcp(address, port, now = Date.now) {
   return new Promise(resolve => {
     const socket = net.createConnection({host: address, port});
@@ -68,7 +78,7 @@ export async function tcp(address, port, now = Date.now) {
     const finish = state => { if (!settled) { settled = true; socket.destroy(); resolve({state, observed_at_unix_ms: now(), source: 'continuum_tcp', reference: `${address}:${port} ${state}`}); } };
     socket.setTimeout(2500, () => finish('unreachable'));
     socket.once('connect', () => finish('healthy'));
-    socket.once('error', error => finish(error.code === 'ECONNREFUSED' ? 'reachable' : error.code === 'ETIMEDOUT' ? 'unreachable' : 'unknown'));
+    socket.once('error', error => finish(tcpErrorState(error.code)));
   });
 }
 export async function nmc(args) {
