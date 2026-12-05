@@ -30,6 +30,13 @@
         if (!dnsLabel.test(catalogue.runtime_cluster_id || '')) return null;
         return `/k8s/deployment/recovery-status?${new URLSearchParams({cluster_id:catalogue.runtime_cluster_id,namespace:product.id,deployment:product.id})}`;
     }
+    // The product's page on the public website: its declared website_path when
+    // that is a plain site path, otherwise /<id>. Never another origin.
+    const sitePath = /^\/[a-z0-9-]+(?:\/[a-z0-9-]+)*$/;
+    function productLink(product) {
+        const path = sitePath.test(product?.website_path || '') ? product.website_path : `/${encodeURIComponent(product?.id || '')}`;
+        return `https://neuralmimicry.ai${path}`;
+    }
     async function refresh(root, status, fetchJson) {
         try {
             let result = await fetchJson('/platform/products');
@@ -49,8 +56,7 @@
                 const description = document.createElement('p'); description.textContent = product.description;
                 const runtime = document.createElement('p'); runtime.className = 'platform-product-observation'; runtime.textContent = observations[index];
                 const owners = document.createElement('p'); owners.textContent = 'Change approval: Conductor · Release and operations: Continuum';
-                const link = document.createElement('a'); link.href = `https://neuralmimicry.ai/${encodeURIComponent(product.id)}`;
-                if (product.id === 'aarnn') link.href = 'https://neuralmimicry.ai/aarnn-neuroscience';
+                const link = document.createElement('a'); link.href = productLink(product);
                 link.textContent = `About ${product.name}`;
                 card.append(heading, description, runtime, owners, link); root.append(card);
             });
@@ -60,7 +66,7 @@
             status.textContent = 'Product catalogue or observation unavailable. No healthy state is inferred.';
         }
     }
-    const api = { observation, statusPath, refresh };
+    const api = { observation, statusPath, productLink, refresh };
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
     global.NMCProductCatalog = api;
 })(typeof window === 'undefined' ? globalThis : window);

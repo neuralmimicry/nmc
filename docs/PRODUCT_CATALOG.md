@@ -1,7 +1,8 @@
 # Product discovery and runtime observations
 
-Continuum recognises eleven public-facing product identities, including Cora,
-Foresight, Verity and Relay. `nmc_server/src/docs/public/products.json` is the
+Continuum recognises twelve public-facing product identities, including Cora,
+Foresight, Verity, Relay and AMES (AARNN Morphoelectrical Synthesis, served
+natively at ames.neuralmimicry.ai, so it has no Deployment target). `nmc_server/src/docs/public/products.json` is the
 catalogue of declared names, repository identities, relationships and owners.
 It contains no tokens, source records or live operational payloads. Registration
 is not evidence of health, forecast qualification or execution permission.

@@ -194,6 +194,24 @@
       "delivery_authority": "conductor",
       "operations_authority": "continuum",
       "runtime_target": null
+    },
+    {
+      "id": "ames",
+      "name": "AMES",
+      "description": "AARNN Morphoelectrical Synthesis: FPAA circuits found while AARNN runs, with SPICE netlists, PCB layouts and the FPAA capacity needed next.",
+      "repository": "https://github.com/neuralmimicry/aarnn_rust",
+      "website_path": "/aarnn-neuroscience/ames",
+      "related_products": [
+        "aarnn",
+        "conductor",
+        "continuum"
+      ],
+      "dependencies": [
+        "customers"
+      ],
+      "delivery_authority": "conductor",
+      "operations_authority": "continuum",
+      "runtime_target": null
     }
   ]
 }
