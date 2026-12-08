@@ -212,7 +212,7 @@ Tracey now spans four internal units plus a shared helper layer:
 
 Together they provide:
 - heartbeat ingestion (`/tracey/agents/heartbeat`)
-- fleet summaries and analytics (`/tracey/agents`, `/tracey/fleet`, `/tracey/analytics`)
+- fleet summaries and analytics (`/tracey/agents`, `/tracey/fleet`, `/tracey/analytics`); `/tracey/agents?liveness_only=true` returns only liveness fields for host recovery
 - adaptive plan/ramp/optimise/repeat synthesis (`/tracey/adaptive`)
 - rack, server, GPU, and compromise views
 - compromise-assessment fleet and per-agent handoff (`/tracey/assessment/fleet`, `/tracey/agents/{id}/assessment/plan`, `/tracey/agents/{id}/assessment/report`)

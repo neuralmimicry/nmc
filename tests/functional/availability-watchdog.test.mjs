@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {assess, allowedByHistory, Watchdog, Journal, unwrap, validateConfig, requestFor, collect, recoveryHost, traceyAgent, tcpErrorState} from '../../scripts/availability-watchdog.mjs';
+import {assess, allowedByHistory, Watchdog, Journal, unwrap, validateConfig, requestFor, collect, recoveryHost, traceyAgent, tcpErrorState, nmc} from '../../scripts/availability-watchdog.mjs';
 import {BootJournal} from '../../scripts/host-boot-journal.mjs';
 const stamp = Date.now();
 const observed = value => ({value, observed_at_unix_ms: stamp});
@@ -230,4 +230,42 @@ test('a dead host on the local segment counts as unreachable, not unknown', () =
   assert.equal(tcpErrorState('ENETUNREACH'), 'unknown');
   assert.equal(tcpErrorState('ECONNRESET'), 'unknown');
   assert.equal(tcpErrorState(undefined), 'unknown');
+});
+test('a failed fleet read names its cause instead of a bare "unavailable" (the 8 Dec qc00 outage)',async()=>{
+  // The 3 MB fleet overflowed the CLI's 1 MiB buffer; the hold reason hid why.
+  const c=validateConfig(nativeConfig());
+  const api=async args=>{if(args[0]==='tracey'){const e=Error('stdout maxBuffer length exceeded');e.code='ERR_CHILD_PROCESS_STDIO_MAXBUFFER';throw e;}return {};};
+  const probe=async()=>({state:'unreachable',observed_at_unix_ms:Date.now(),reference:'192.168.1.60:22 unreachable'});
+  const s=await collect(c,api,probe);
+  const agent=s.hosts.find(h=>h.id==='qc00').agent;
+  assert.equal(agent.value,null);assert.match(agent.error,/fleet read failed: ERR_CHILD_PROCESS_STDIO_MAXBUFFER/);
+  const x=nativeSnapshot();x.hosts[0].agent=agent;const now=Date.now();
+  const a=assess(c,refresh(x,now),now);
+  assert.equal(a.action,'hold');assert.match(a.states.qc00.reason,/observation unavailable \(fleet read failed: ERR_CHILD_PROCESS_STDIO_MAXBUFFER\)/);
+  assert.match(traceyAgent({value:{agents:[]},observed_at_unix_ms:1},'tracey-x').error,/tracey-x absent from the fleet/);
+  assert.equal(traceyAgent({value:{agents:[{agent_id:'a'}]},observed_at_unix_ms:1},'a').error,undefined);
+});
+test('a dead agent polled at Continuum\'s maximum backoff is still current evidence',()=>{
+  // Continuum backs off polling an unreachable agent to status_max_backoff_ms
+  // (120 s by default), so a fixed 120 s bound flapped to unknown.
+  const c=validateConfig(nativeConfig());
+  const at=(age,backoff)=>{const s=nativeSnapshot();s.hosts[0].agent.value.last_query_epoch_ms=stamp-age;if(backoff!==undefined)s.hosts[0].agent.status_max_backoff_ms=backoff;return assess(c,s,stamp);};
+  assert.equal(at(140000,120000).action,'warm_restart');
+  assert.equal(at(160000,120000).states.qc00.state,'unknown');
+  assert.equal(at(140000).states.qc00.state,'unknown');
+  assert.equal(at(140000,3600000).states.qc00.state,'unknown');
+  assert.equal(traceyAgent({value:{agents:[{agent_id:'a'}],status_max_backoff_ms:120000},observed_at_unix_ms:1},'a').status_max_backoff_ms,120000);
+  assert.equal(traceyAgent({value:{agents:[{agent_id:'a'}],discovery:{status_max_backoff_ms:90000}},observed_at_unix_ms:1},'a').status_max_backoff_ms,90000);
+});
+test('the Tracey fleet is read as a liveness-only view over the local API, with no output bound',async()=>{
+  const http=await import('node:http');
+  const seen=[];const padding='x'.repeat(2*1024*1024);
+  const server=http.createServer((req,res)=>{seen.push({url:req.url,auth:req.headers.authorization});res.setHeader('content-type','application/json');res.end(JSON.stringify({success:true,data:{success:true,data:{liveness_only:true,stale_after_seconds:90,status_max_backoff_ms:120000,agents:[{agent_id:'tracey-qc00',status:'offline'}],padding}}}));});
+  await new Promise(r=>server.listen(0,'127.0.0.1',r));
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),'watchdog-home-'));fs.mkdirSync(path.join(home,'.nmc'),{mode:0o700});
+  fs.writeFileSync(path.join(home,'.nmc','config.json'),JSON.stringify({default_connection:'local',connections:[{name:'local',endpoint:`http://127.0.0.1:${server.address().port}`,token:'t0k'}]}),{mode:0o600});
+  const previous=process.env.HOME;process.env.HOME=home;
+  try{const fleet=await nmc(['tracey','agents']);assert.equal(fleet.agents[0].agent_id,'tracey-qc00');assert.equal(fleet.status_max_backoff_ms,120000);}
+  finally{process.env.HOME=previous;server.close();fs.rmSync(home,{recursive:true,force:true});}
+  assert.equal(seen.length,1);assert.equal(seen[0].url,'/tracey/agents?liveness_only=true');assert.equal(seen[0].auth,'Bearer t0k');
 });

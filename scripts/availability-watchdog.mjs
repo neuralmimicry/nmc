@@ -81,32 +81,43 @@ export async function tcp(address, port, now = Date.now) {
     socket.once('error', error => finish(tcpErrorState(error.code)));
   });
 }
+// Read typed liveness evidence straight from the local Continuum API, using the
+// same protected profile as the CLI. Liveness reads ask the server for the
+// liveness fields only, so telemetry published by healthy hosts (or missing
+// from a failed one) can neither block nor bloat a recovery decision.
+async function localLiveness(path, params) {
+  const profilePath = `${process.env.HOME}/.nmc/config.json`;
+  const st = fs.lstatSync(profilePath);
+  if (!st.isFile() || st.isSymbolicLink() || st.uid !== process.getuid() || (st.mode & 0o077)) throw Error('Private local Continuum profile required');
+  const profile = JSON.parse(fs.readFileSync(profilePath,'utf8'));
+  const connection = profile.connections.find(c=>c.name===profile.default_connection);
+  const endpoint = new URL(connection.endpoint);
+  if (!['127.0.0.1','localhost','[::1]'].includes(endpoint.hostname) || !['http:','https:'].includes(endpoint.protocol) || !connection.token) throw Error('Authenticated local Continuum connection required');
+  const url = new URL(path,endpoint);
+  for (const [k, v] of Object.entries({...params, liveness_only: 'true'})) url.searchParams.set(k, v);
+  const response = await fetch(url,{headers:{Authorization:`Bearer ${connection.token}`},signal:AbortSignal.timeout(8000)});
+  if (!response.ok) throw Error(`Liveness request ${path} failed: HTTP ${response.status}`);
+  return unwrap(JSON.stringify(await response.json()));
+}
+// Bound for CLI output. Generous because a refused read is silent loss of
+// evidence: on 8 Dec 2026 the 3 MB Tracey fleet overflowed a 1 MiB bound and
+// hid a hung native host from recovery for 15 hours.
+export const CLI_MAX_BUFFER_BYTES = 32 * 1024 * 1024;
 export async function nmc(args) {
-  if (args[0] === 'k8s' && args[1] === 'node-resources') {
-    // Use the same protected local profile as the CLI, but request only the
-    // typed host evidence. Metrics on the failed host must not block recovery.
-    const profilePath = `${process.env.HOME}/.nmc/config.json`;
-    const st = fs.lstatSync(profilePath);
-    if (!st.isFile() || st.isSymbolicLink() || st.uid !== process.getuid() || (st.mode & 0o077)) throw Error('Private local Continuum profile required');
-    const profile = JSON.parse(fs.readFileSync(profilePath,'utf8'));
-    const connection = profile.connections.find(c=>c.name===profile.default_connection);
-    const endpoint = new URL(connection.endpoint);
-    if (!['127.0.0.1','localhost','[::1]'].includes(endpoint.hostname) || !['http:','https:'].includes(endpoint.protocol) || !connection.token) throw Error('Authenticated local Continuum connection required');
-    const url = new URL('/k8s/node-resources',endpoint);
-    url.searchParams.set('node',args[2]); url.searchParams.set('liveness_only','true');
-    const response = await fetch(url,{headers:{Authorization:`Bearer ${connection.token}`},signal:AbortSignal.timeout(8000)});
-    if (!response.ok) throw Error(`Host liveness request failed: HTTP ${response.status}`);
-    return unwrap(JSON.stringify(await response.json()));
-  }
-  return unwrap((await execute('/usr/bin/nmc', [...args, '--output', 'json'], {timeout: args[0] === 'device' && args[1] === 'diagnostics' ? 35000 : 15000, maxBuffer: 1024 * 1024})).stdout);
+  if (args[0] === 'k8s' && args[1] === 'node-resources') return localLiveness('/k8s/node-resources', {node: args[2]});
+  if (args[0] === 'tracey' && args[1] === 'agents') return localLiveness('/tracey/agents', {});
+  return unwrap((await execute('/usr/bin/nmc', [...args, '--output', 'json'], {timeout: args[0] === 'device' && args[1] === 'diagnostics' ? 35000 : 15000, maxBuffer: CLI_MAX_BUFFER_BYTES})).stdout);
 }
 const targetArgs = (c, t) => ['--cluster-id', c.cluster_id, '--namespace', t.namespace, '--deployment', t.deployment];
-async function observed(call) { try { return {value: await call(), observed_at_unix_ms: Date.now()}; } catch { return {value: null, observed_at_unix_ms: Date.now()}; } }
+// A failed read is recorded with its cause: silent loss of evidence hid the
+// 8 Dec 2026 qc00 outage behind an unexplained 'observation unavailable'.
+async function observed(call) { try { return {value: await call(), observed_at_unix_ms: Date.now()}; } catch (error) { return {value: null, observed_at_unix_ms: Date.now(), error: String(error?.code ?? error?.message ?? error).slice(0, 160)}; } }
 // Select one agent's record from the fleet read; a missing agent is unknown.
 export function traceyAgent(fleet, agentId) {
   const agents = fleet?.value?.agents;
   const record = Array.isArray(agents) ? agents.find(a => a?.agent_id === agentId) ?? null : null;
-  return {value: record, observed_at_unix_ms: fleet?.observed_at_unix_ms, stale_after_seconds: fleet?.value?.stale_after_seconds};
+  const error = fleet?.error ? `fleet read failed: ${fleet.error}` : !Array.isArray(agents) ? 'fleet read returned no agent list' : record ? undefined : `${agentId} absent from the fleet`;
+  return {value: record, observed_at_unix_ms: fleet?.observed_at_unix_ms, stale_after_seconds: fleet?.value?.stale_after_seconds, status_max_backoff_ms: fleet?.value?.status_max_backoff_ms ?? fleet?.value?.discovery?.status_max_backoff_ms, ...(error ? {error} : {})};
 }
 export async function collect(c, api = nmc, probe = tcp) {
   const s = {observed_at_unix_ms: Date.now(), hosts: [], services: []};
@@ -182,12 +193,16 @@ export function hostEvidence(c, s, h, inv, now = Date.now()) {
     // current poll that has failed for longer than both the outage window and
     // the fleet's staleness bound.
     const a = o.agent, r = a?.value;
-    if (!r || !fresh(a.observed_at_unix_ms, now)) return unknown('Tracey agent observation unavailable');
+    if (!r || !fresh(a.observed_at_unix_ms, now)) return unknown(`Tracey agent observation unavailable${a?.error ? ` (${a.error})` : ''}`);
     if (r.status === 'healthy' && r.stale === false) return healthy('Tracey agent healthy');
     const staleAfter = Number.isInteger(a.stale_after_seconds) && a.stale_after_seconds > 0 && a.stale_after_seconds <= 3600 ? a.stale_after_seconds : 90;
     const lastSeen = r.last_seen_epoch_ms, lastQuery = r.last_query_epoch_ms;
     if (!Number.isSafeInteger(lastSeen) || lastSeen <= 0 || lastSeen > now || now - lastSeen < Math.max(c.outage_seconds * 1000, (staleAfter + 30) * 1000)) return unknown('Tracey agent not seen before, or not yet past the outage window');
-    if (r.stale !== true || r.status_reachable !== false || r.status === 'healthy' || !Number.isSafeInteger(lastQuery) || now - lastQuery < -5000 || now - lastQuery > 120000) return unknown('Tracey agent is not being polled, or not proven offline');
+    // Continuum backs off polling an unreachable agent up to its configured
+    // maximum, so a current poll is one within that backoff (at least 120 s).
+    const backoff = a.status_max_backoff_ms;
+    const queryBound = Number.isSafeInteger(backoff) && backoff > 0 && backoff <= 600000 ? Math.max(120000, backoff + 30000) : 120000;
+    if (r.stale !== true || r.status_reachable !== false || r.status === 'healthy' || !Number.isSafeInteger(lastQuery) || now - lastQuery < -5000 || now - lastQuery > queryBound) return unknown('Tracey agent is not being polled, or not proven offline');
   }
   if (o.network?.state !== 'unreachable' || !tcpFresh) return unknown(`TCP probe ${o.network?.state ?? 'missing'}`);
   if (!observedFresh(o.diagnostics) || !fresh(o.diagnostics.value.observed_at_unix_ms, now) || !/System Power\s*:\s*on/.test(o.diagnostics.value.chassis_status ?? '') || /Power Overload\s*:\s*true|Main Power Fault\s*:\s*true|Cooling\/Fan Fault\s*:\s*true/.test(o.diagnostics.value.chassis_status ?? '')) return unknown('BMC power-on/fault evidence unavailable');

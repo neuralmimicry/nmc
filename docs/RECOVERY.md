@@ -138,8 +138,24 @@ healthy:
 - **Native hosts** (not Kubernetes nodes, for example the Slurm and model hosts):
   the host's own Tracey agent, which Continuum polls directly. It must be stale
   and unreachable, last seen longer ago than both the outage window and the fleet
-  staleness bound, and still being polled within the last two minutes. An
-  independent TCP timeout is also required.
+  staleness bound, and still being polled within Continuum's maximum poll backoff
+  (`status_max_backoff_ms` plus 30 s, at least two minutes). An independent TCP
+  timeout is also required.
+
+  The watchdog reads the fleet through `GET /tracey/agents?liveness_only=true`,
+  which returns only liveness fields. A failed read is reported with its cause in
+  the hold reason. Only Continuum's own poll, the agent's heartbeat or its own
+  signed announcement can show an agent alive. Another agent listing it as a peer
+  is discovery only: it can add a new peer and schedule an immediate poll, but it
+  never refreshes last-seen or reachability and never resets the poll backoff.
+
+  On 2026-12-08 qc00 hung at about 06:21 and was not restarted automatically.
+  The watchdog read the full fleet (3 MB of per-agent metrics) through the CLI with
+  a 1 MiB output bound, so every read failed, and the hold said only "Tracey agent
+  observation unavailable". Behind that, one agent still listed qc00 as a peer,
+  and each listing marked it reachable and seen 0 s ago. That alone would have
+  held recovery indefinitely. An operator power-cycled qc00 through
+  `nmc device action` at 21:40.
 
 BMC diagnostics are read only for a host that does not answer TCP, so a large
 commissioned estate adds no ipmitool load while it is healthy.
