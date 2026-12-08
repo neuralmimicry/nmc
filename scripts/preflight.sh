@@ -147,6 +147,7 @@ run env NMC_SERVER_BIN="$SERVER_BIN" python3 tests/functional/server_authz_integ
 
 log "running Tracey discovery trust functional test"
 run env NMC_SERVER_BIN="$SERVER_BIN" python3 tests/functional/tracey_discovery_security_test.py
+run env NMC_SERVER_BIN="$SERVER_BIN" python3 tests/functional/tracey_peer_hint_liveness_test.py
 
 if command -v node >/dev/null 2>&1; then
   log "checking dashboard browser test syntax"

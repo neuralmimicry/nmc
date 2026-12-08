@@ -1693,14 +1693,23 @@ namespace NMC::Server {
                 peer.statusAddrTrusted = statusAddrTrusted;
                 peer.statusAddrOrigin = statusAddrTrusted ? "peer-hint-trusted" : "peer-hint-unverified";
             }
-            peer.statusReachable = true;
-            peer.lastSeenEpochMs = std::max(peer.lastSeenEpochMs, nowMs);
-            peer.stale = false;
-            peer.nextQueryEpochMs = nowMs;
+            // A hint is discovery, not liveness: it says another agent lists
+            // this peer, not that the peer answers. Only Continuum's own poll,
+            // the peer's heartbeat or its own announcement may prove it alive.
+            // Treating hints as liveness kept a dead host "seen 0 s ago" for
+            // as long as any agent still listed it, which hid the outage from
+            // the availability watchdog (qc00, 8 Dec 2026).
+            const bool addressChanged = previousPeerStatusAddr != peer.statusAddr;
+            if (wasNewPeer || addressChanged) {
+                // Verify a newly learned endpoint at once; otherwise keep the
+                // poll schedule, including the backoff of an unreachable peer.
+                peer.nextQueryEpochMs = nowMs;
+            }
             if (peer.status.empty()) {
                 peer.status = "unknown";
             }
-            if (peer.linkState.empty() || peer.linkState == "offline" || peer.linkState == "announcement-only") {
+            if (peer.linkState.empty() || peer.linkState == "announcement-only"
+                || (peer.linkState == "offline" && addressChanged)) {
                 peer.linkState = "discovered";
             }
             peer.linkSecurity = deriveLinkSecurity(peer.signatureVerified, &hintedEndpoint, traceyTlsVerify);
@@ -1714,7 +1723,7 @@ namespace NMC::Server {
                 peer.coordinatorEpoch = std::max(peer.coordinatorEpoch, hint.coordinatorEpoch);
             }
 
-            if (wasNewPeer || previousPeerStatusAddr != peer.statusAddr) {
+            if (wasNewPeer || addressChanged) {
                 appendTraceyAgentLogLocked(
                         peer.agentId,
                         nowMs,
@@ -2185,9 +2194,54 @@ namespace NMC::Server {
     }
 
     void APIRoutes::handleListTraceyAgents(const httplib::Request& req, httplib::Response& res) {
-        (void)req;
         const int64_t nowMs = nowEpochMs();
         markTraceyStaleAgents(nowMs);
+
+        // Liveness-only fleet view for host recovery. The full view carries
+        // every agent's metrics (about 330 KB each, 3 MB for 15 agents on
+        // 8 Dec 2026); a recovery observer needs only liveness, and must not
+        // fail because healthy hosts publish more telemetry.
+        if (req.has_param("liveness_only") && req.get_param_value("liveness_only") == "true") {
+            nlohmann::json agents = nlohmann::json::array();
+            {
+                std::lock_guard<std::mutex> lock(dataMutex);
+                for (const auto& [id, agent] : traceyAgents) {
+                    const int64_t lastSignalMs = std::max(agent.lastSeenEpochMs, agent.lastAnnouncementEpochMs);
+                    const int64_t ageSeconds = (lastSignalMs > 0 && nowMs > lastSignalMs) ? (nowMs - lastSignalMs) / 1000 : 0;
+                    const bool isStale = agent.stale || ageSeconds > traceyStaleAfterSeconds;
+                    agents.push_back({
+                            {"agent_id", agent.agentId.empty() ? id : agent.agentId},
+                            {"status", isStale ? std::string("offline") : normalizeTraceyStatus(agent.status)},
+                            {"stale", isStale},
+                            {"status_reachable", agent.statusReachable},
+                            {"last_seen_epoch_ms", agent.lastSeenEpochMs},
+                            {"last_announcement_epoch_ms", agent.lastAnnouncementEpochMs},
+                            {"last_query_epoch_ms", agent.lastQueryEpochMs},
+                            {"next_query_epoch_ms", agent.nextQueryEpochMs},
+                            {"query_failures", agent.queryFailures},
+                            {"status_addr", agent.statusAddr},
+                            {"link_state", agent.linkState},
+                            {"source", agent.source},
+                            {"last_error", agent.lastError}
+                    });
+                }
+            }
+            std::sort(agents.begin(), agents.end(), [](const nlohmann::json& a, const nlohmann::json& b) {
+                return a["agent_id"].get<std::string>() < b["agent_id"].get<std::string>();
+            });
+            Models::CloudResponse apiResponse;
+            apiResponse.success = true;
+            apiResponse.message = "Tracey agent liveness listed successfully.";
+            apiResponse.data = {
+                    {"liveness_only", true},
+                    {"stale_after_seconds", traceyStaleAfterSeconds},
+                    {"status_poll_ms", traceyStatusPollMs},
+                    {"status_max_backoff_ms", traceyStatusMaxBackoffMs},
+                    {"agents", agents}
+            };
+            sendJsonResponse(res, apiResponse);
+            return;
+        }
 
         std::vector<TraceyAgent> snapshot;
         std::vector<TraceyRequirement> requirementSnapshot;
