@@ -301,6 +301,40 @@ jobs:
           if [[ -z "$jobs" || ! "$jobs" =~ ^[0-9]+$ || "$jobs" -lt 1 ]]; then
             jobs=2
           fi
+          # A runner's cgroup can allow less memory than one compile per core
+          # needs: on 9 Dec 2026 sm00's 8G runner slice OOM-killed 32 parallel
+          # compiles of the server. Allow about 512 MiB per compile under the
+          # tightest memory.high or memory.max of this job's cgroup and its
+          # ancestors (Linux, cgroup v2).
+          per_job=$((512 * 1024 * 1024))
+          limit=""
+          if [[ -r /proc/self/cgroup ]]; then
+            cg="$(sed -n 's/^0:://p' /proc/self/cgroup)"
+            while [[ -n "$cg" ]]; do
+              for f in memory.high memory.max; do
+                v="$(cat "/sys/fs/cgroup${cg%/}/$f" 2>/dev/null || true)"
+                if [[ "$v" =~ ^[0-9]+$ ]]; then
+                  if [[ -z "$limit" ]] || (( v < limit )); then
+                    limit="$v"
+                  fi
+                fi
+              done
+              if [[ "$cg" == "/" ]]; then
+                break
+              fi
+              cg="$(dirname "$cg")"
+            done
+          fi
+          if [[ -n "$limit" ]]; then
+            cap=$(( limit / per_job ))
+            if (( cap < 1 )); then
+              cap=1
+            fi
+            if (( cap < jobs )); then
+              echo "Memory limit $(( limit / 1048576 )) MiB: building with $cap jobs, not $jobs"
+              jobs="$cap"
+            fi
+          fi
           cmake --build "$BUILD_DIR" --config Release --parallel "$jobs"
 
       - name: Smoke test client
