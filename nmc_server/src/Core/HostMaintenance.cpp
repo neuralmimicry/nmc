@@ -22,8 +22,43 @@ namespace {
 constexpr size_t kMaxEventsPerRecord = 64;
 constexpr size_t kMaxRecentEvents = 256;
 constexpr size_t kMaxHistory = 32;
-constexpr size_t kMaxStateBytes = 8 * 1024 * 1024;
+constexpr size_t kMaxHistoryEvents = 16;
+constexpr size_t kMaxStateBytes = 16 * 1024 * 1024;
 constexpr size_t kMaxDetailBytes = 512;
+constexpr size_t kMaxEventDetailBytes = 4096;
+constexpr size_t kMaxEvidenceBytes = 16 * 1024;
+constexpr size_t kMaxMarkerBytes = 64 * 1024;
+
+// Length of the well-formed UTF-8 sequence that starts at @p i, or 0.
+size_t utf8SequenceLength(const std::string& text, size_t i) {
+    const auto byte = [&](size_t k) { return static_cast<unsigned char>(text[k]); };
+    const unsigned char lead = byte(i);
+    if (lead < 0x80) return 1;
+    size_t length = 0;
+    uint32_t point = 0;
+    if (lead >= 0xC2 && lead <= 0xDF) {
+        length = 2;
+        point = lead & 0x1F;
+    } else if (lead >= 0xE0 && lead <= 0xEF) {
+        length = 3;
+        point = lead & 0x0F;
+    } else if (lead >= 0xF0 && lead <= 0xF4) {
+        length = 4;
+        point = lead & 0x07;
+    } else {
+        return 0;
+    }
+    if (i + length > text.size()) return 0;
+    for (size_t k = 1; k < length; ++k) {
+        if ((byte(i + k) & 0xC0) != 0x80) return 0;
+        point = (point << 6) | (byte(i + k) & 0x3F);
+    }
+    if ((length == 3 && point < 0x800) || (length == 4 && (point < 0x10000 || point > 0x10FFFF))
+        || (point >= 0xD800 && point <= 0xDFFF)) {
+        return 0;
+    }
+    return length;
+}
 
 bool safeIdentifier(const std::string& value, size_t maxLength = 128) {
     if (value.empty() || value.size() > maxLength) return false;
@@ -49,21 +84,79 @@ bool safeAddress(const std::string& value) {
 }
 
 bool printableText(const std::string& value, size_t minLength, size_t maxLength) {
-    if (value.size() < minLength || value.size() > maxLength) return false;
+    if (value.size() < minLength || value.size() > maxLength || !validUtf8(value)) return false;
     return std::all_of(value.begin(), value.end(), [](unsigned char ch) {
         return ch >= 0x20 && ch != 0x7f;
     });
 }
 
-std::string bounded(std::string value, size_t maximum = kMaxDetailBytes) {
-    if (value.size() > maximum) {
-        value.resize(maximum);
-        value += "...";
-    }
+// Valid UTF-8, at most @p maximum bytes (cut on a code-point boundary), no
+// control characters. Every free-text field passes through here.
+std::string bounded(const std::string& input, size_t maximum = kMaxDetailBytes) {
+    std::string value = sanitizeUtf8(input);
+    if (value.size() > maximum) value = truncateUtf8(value, maximum) + "...";
     for (char& ch : value) {
         if (static_cast<unsigned char>(ch) < 0x20 || ch == 0x7f) ch = ' ';
     }
     return value;
+}
+
+// Structured detail kept in events, evidence and history is size-capped so
+// the state file stays well under what load() accepts.
+// Returns a copy whose strings are all valid UTF-8 (re-parsed from the
+// replacing serialiser), so every view built from it serialises strictly.
+Json boundedJson(const Json& value, size_t maximum) {
+    const std::string text = safeDump(value);
+    if (text.size() <= maximum) {
+        const Json clean = Json::parse(text, nullptr, false);
+        return clean.is_discarded() ? Json{{"unparseable", true}} : clean;
+    }
+    return Json{{"truncated", true}, {"bytes", text.size()}, {"head", truncateUtf8(text, 512)}};
+}
+
+// Reads a private file (the policy, the state or the marker): no symlink,
+// one link, regular, at most maxBytes, not group- or world-writable, owned by
+// root or this process's user. 1 read, 0 missing, -1 refused (why is set).
+int readPrivateFile(const std::string& path, size_t maxBytes, std::string& content, std::string& why) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno == ENOENT) return 0;
+        why = path + " could not be opened: " + std::strerror(errno);
+        return -1;
+    }
+    struct stat info {};
+    bool readable = ::fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_nlink == 1
+                    && static_cast<size_t>(info.st_size) <= maxBytes && (info.st_mode & 0022) == 0
+                    && trustedOwner(info.st_uid, ::geteuid());
+    if (readable) {
+        content.assign(static_cast<size_t>(info.st_size), '\0');
+        size_t offset = 0;
+        while (offset < content.size()) {
+            const ssize_t count = ::read(fd, content.data() + offset, content.size() - offset);
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) {
+                readable = false;
+                break;
+            }
+            offset += static_cast<size_t>(count);
+        }
+    }
+    ::close(fd);
+    if (!readable) {
+        why = path + " must be a single-link regular file of at most " + std::to_string(maxBytes / 1024)
+              + " KiB, owned by root or the server's user, and not group- or world-writable";
+        return -1;
+    }
+    return 1;
+}
+
+bool fsyncDirectoryOf(const std::string& path) {
+    const std::filesystem::path directory = std::filesystem::path(path).parent_path();
+    const int dirFd = ::open(directory.empty() ? "." : directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirFd < 0) return false;
+    const bool synced = ::fsync(dirFd) == 0;
+    ::close(dirFd);
+    return synced;
 }
 
 std::string stringField(const Json& object, const char* key) {
@@ -135,8 +228,14 @@ std::string slurmReason(const Record& record) {
     return record.slurmReason.empty() ? "swarmhpc-maintenance:nmc:" + record.maintenanceId : record.slurmReason;
 }
 
+// Held means ours to release. cordon_pending is held too: it is written only
+// after the node was seen schedulable, so uncordoning it is always correct.
 bool held(const Mark& mark) {
-    return mark.status == "cordoned";
+    return mark.status == "cordoned" || mark.status == "cordon_pending";
+}
+
+bool wrapperVerb(const std::string& value) {
+    return value.empty() || value == "drain" || value == "undrain";
 }
 
 bool writeFully(int fd, const std::string& data) {
@@ -153,6 +252,54 @@ bool writeFully(int fd, const std::string& data) {
 }
 
 } // namespace
+
+bool validUtf8(const std::string& value) {
+    for (size_t i = 0; i < value.size();) {
+        const size_t length = utf8SequenceLength(value, i);
+        if (length == 0) return false;
+        i += length;
+    }
+    return true;
+}
+
+std::string sanitizeUtf8(const std::string& value) {
+    if (validUtf8(value)) return value;
+    std::string out;
+    out.reserve(value.size() + 8);
+    for (size_t i = 0; i < value.size();) {
+        const size_t length = utf8SequenceLength(value, i);
+        if (length == 0) {
+            out += "\xEF\xBF\xBD";
+            ++i;
+        } else {
+            out.append(value, i, length);
+            i += length;
+        }
+    }
+    return out;
+}
+
+std::string truncateUtf8(const std::string& value, size_t maxBytes) {
+    if (value.size() <= maxBytes) return value;
+    size_t cut = maxBytes;
+    while (cut > 0 && (static_cast<unsigned char>(value[cut]) & 0xC0) == 0x80) --cut;
+    return value.substr(0, cut);
+}
+
+std::string tailUtf8(const std::string& value, size_t maxBytes) {
+    if (value.size() <= maxBytes) return value;
+    size_t start = value.size() - maxBytes;
+    while (start < value.size() && (static_cast<unsigned char>(value[start]) & 0xC0) == 0x80) ++start;
+    return value.substr(start);
+}
+
+std::string safeDump(const Json& value, int indent) {
+    return value.dump(indent, ' ', false, Json::error_handler_t::replace);
+}
+
+bool trustedOwner(uid_t owner, uid_t self) {
+    return owner == 0 || owner == self;
+}
 
 std::string stateName(State state) {
     switch (state) {
@@ -386,6 +533,15 @@ bool parseConfig(const Json& document, Config& out, std::string& error) {
         }
         config.statePath = path;
     }
+    config.markerPath = out.markerPath;
+    if (document.contains("marker_path")) {
+        const std::string path = stringField(document, "marker_path");
+        if (path.empty() || path.front() != '/' || path.size() > 1024) {
+            error = "marker_path must be an absolute path";
+            return false;
+        }
+        config.markerPath = path;
+    }
     out = std::move(config);
     return true;
 }
@@ -427,12 +583,15 @@ Json Record::toJson() const {
             {"rolling_back", rollingBack},
             {"rollback_reason", rollbackReason},
             {"rollback_deadline_at_ms", rollbackDeadlineAtMs},
-            {"force", force},
+            {"refused_verb", refusedVerb},
+            {"force_verb", forceVerb},
             {"force_reason", forceReason},
+            {"residual_holds", residualHolds},
+            {"cleanup_confirmed", cleanupConfirmed},
             {"failure_stage", failureStage},
             {"failure_reason", failureReason},
             {"failed_from", stateName(failedFrom)},
-            {"last_evidence", lastEvidence},
+            {"last_evidence", boundedJson(lastEvidence, kMaxEvidenceBytes)},
             {"events", eventArray},
             {"version", version}};
 }
@@ -455,7 +614,11 @@ std::optional<Record> Record::fromJson(const Json& value) {
         record.action = *action;
         record.state = *state;
         record.failedFrom = *failedFrom;
+        // The state file feeds commands run on hosts: re-validate what it
+        // names exactly as a request would be validated.
         record.units = value.value("units", std::vector<std::string>{});
+        if (record.units.size() > 64 || !std::all_of(record.units.begin(), record.units.end(), safeUnitName)) return std::nullopt;
+        if (!record.requestId.empty() && !safeIdentifier(record.requestId)) return std::nullopt;
         record.automated = value.value("automated", false);
         record.phase = value.value("phase", std::string{});
         record.createdAtMs = value.value("created_at_ms", int64_t{0});
@@ -474,6 +637,7 @@ std::optional<Record> Record::fromJson(const Json& value) {
         readMark("kubernetes", record.k8s);
         readMark("aarnn", record.aarnn);
         record.slurmReason = value.value("slurm_reason", std::string{});
+        if (!record.slurmReason.empty() && !safeIdentifier(record.slurmReason, 256)) return std::nullopt;
         record.hostDrainInvoked = value.value("host_drain_invoked", false);
         record.k8sDrained = value.value("k8s_drained", false);
         record.bootIdBefore = value.value("boot_id_before", std::string{});
@@ -487,8 +651,15 @@ std::optional<Record> Record::fromJson(const Json& value) {
         record.rollingBack = value.value("rolling_back", false);
         record.rollbackReason = value.value("rollback_reason", std::string{});
         record.rollbackDeadlineAtMs = value.value("rollback_deadline_at_ms", int64_t{0});
-        record.force = value.value("force", false);
+        record.refusedVerb = value.value("refused_verb", std::string{});
+        record.forceVerb = value.value("force_verb", std::string{});
+        if (!wrapperVerb(record.refusedVerb) || !wrapperVerb(record.forceVerb)) return std::nullopt;
         record.forceReason = value.value("force_reason", std::string{});
+        for (const auto& item : value.value("residual_holds", Json::array())) {
+            if (!item.is_string() || record.residualHolds.size() >= 16) return std::nullopt;
+            record.residualHolds.push_back(bounded(item.get<std::string>()));
+        }
+        record.cleanupConfirmed = value.value("cleanup_confirmed", false);
         record.failureStage = value.value("failure_stage", std::string{});
         record.failureReason = value.value("failure_reason", std::string{});
         record.lastEvidence = value.value("last_evidence", Json::object());
@@ -572,59 +743,71 @@ std::vector<std::string> Engine::openHostsLocked() const {
     return hosts;
 }
 
+// Hosts that take a maintenance slot and provide no capacity: open
+// operations, and released ones whose residual holds nobody confirmed.
+std::vector<std::string> Engine::slotHostsLocked() const {
+    std::vector<std::string> hosts;
+    for (const auto& [id, record] : records_) {
+        if (record.occupiesSlot()) hosts.push_back(id);
+    }
+    return hosts;
+}
+
 bool Engine::load(std::string& error) {
     std::lock_guard<std::mutex> lock(mutex_);
     stateUnavailable_ = false;
     stateError_.clear();
-    if (config_.statePath.empty()) {
+    markerPresent_ = false;
+    const auto unavailable = [&](const std::string& why) {
         stateUnavailable_ = true;
-        stateError_ = error = "no host maintenance state path is configured";
+        stateError_ = error = bounded(why, 1024);
         return false;
-    }
-    const int fd = ::open(config_.statePath.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) {
-        if (errno == ENOENT) return true;
-        stateUnavailable_ = true;
-        stateError_ = error = "host maintenance state could not be opened: " + std::string(std::strerror(errno));
-        return false;
-    }
-    struct stat info {};
+    };
+    if (config_.statePath.empty()) return unavailable("no host maintenance state path is configured");
+    const std::string markerPath = config_.markerPath.empty() ? config_.statePath + ".marker" : config_.markerPath;
+
+    // The marker says state was written before, and where. Without it a
+    // deleted state file, a wiped directory or a changed state path would
+    // silently read as "no host under maintenance".
     std::string content;
-    bool readable = ::fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_nlink == 1
-                    && static_cast<size_t>(info.st_size) <= kMaxStateBytes && (info.st_mode & 0022) == 0;
-    if (readable) {
-        content.resize(static_cast<size_t>(info.st_size));
-        size_t offset = 0;
-        while (offset < content.size()) {
-            const ssize_t count = ::read(fd, content.data() + offset, content.size() - offset);
-            if (count < 0 && errno == EINTR) continue;
-            if (count <= 0) {
-                readable = false;
-                break;
-            }
-            offset += static_cast<size_t>(count);
+    std::string why;
+    const int marker = readPrivateFile(markerPath, kMaxMarkerBytes, content, why);
+    if (marker < 0) return unavailable("host maintenance marker: " + why);
+    if (marker > 0) {
+        const Json document = Json::parse(content, nullptr, false);
+        if (document.is_discarded() || !document.is_object() || !document.contains("state_path")
+            || !document["state_path"].is_string()) {
+            return unavailable("host maintenance marker " + markerPath + " is not valid");
         }
+        const std::string recorded = document["state_path"].get<std::string>();
+        if (recorded != config_.statePath) {
+            return unavailable("host maintenance marker " + markerPath + " belongs to state file " + recorded + ", but "
+                               + config_.statePath + " is configured; restore that state, or remove the marker deliberately");
+        }
+        markerPresent_ = true;
     }
-    ::close(fd);
-    if (!readable) {
-        stateUnavailable_ = true;
-        stateError_ = error = "host maintenance state must be a single-link regular file, not group/world writable, of at most 8 MiB";
-        return false;
+
+    content.clear();
+    const int state = readPrivateFile(config_.statePath, kMaxStateBytes, content, why);
+    if (state == 0) {
+        if (markerPresent_) {
+            return unavailable("host maintenance state " + config_.statePath + " is missing although " + markerPath
+                               + " shows it was written; hosts may be under maintenance. Restore the state file, or "
+                                 "remove the marker deliberately once no host is drained");
+        }
+        return true;  // first run: an empty estate
     }
+    if (state < 0) return unavailable("host maintenance state: " + why);
     const Json document = Json::parse(content, nullptr, false);
     if (document.is_discarded() || !document.is_object() || document.value("schema_version", 0) != 1
         || !document.contains("records") || !document["records"].is_array()) {
-        stateUnavailable_ = true;
-        stateError_ = error = "host maintenance state is not a valid schema_version 1 document";
-        return false;
+        return unavailable("host maintenance state is not a valid schema_version 1 document");
     }
     std::map<std::string, Record> records;
     for (const Json& item : document["records"]) {
         auto record = Record::fromJson(item);
         if (!record || records.count(record->hostId)) {
-            stateUnavailable_ = true;
-            stateError_ = error = "host maintenance state contains an invalid or duplicate record";
-            return false;
+            return unavailable("host maintenance state contains an invalid or duplicate record");
         }
         records.emplace(record->hostId, std::move(*record));
     }
@@ -644,28 +827,63 @@ bool Engine::load(std::string& error) {
 }
 
 bool Engine::persistLocked(std::string& error) {
+    // Nothing here may escape as an exception: a throw would leave memory
+    // ahead of the disk without stateError_, and the steps would continue.
+    try {
+        return writePersistLocked(error);
+    } catch (const std::exception& exception) {
+        error = "host maintenance state could not be serialised: " + bounded(exception.what());
+        return false;
+    }
+}
+
+bool Engine::writePersistLocked(std::string& error) {
     if (config_.statePath.empty()) {
         error = "no host maintenance state path is configured";
         return false;
     }
-    Json records = Json::array();
-    for (const auto& [id, record] : records_) {
-        (void)id;
-        records.push_back(record.toJson());
+    const auto build = [&] {
+        Json records = Json::array();
+        for (const auto& [id, record] : records_) {
+            (void)id;
+            records.push_back(record.toJson());
+        }
+        Json history = Json::array();
+        for (const auto& item : history_) history.push_back(item);
+        Json events = Json::array();
+        for (const auto& item : recentEvents_) events.push_back(item);
+        const Json document{{"schema_version", 1},
+                            {"saved_at_ms", now()},
+                            {"records", records},
+                            {"history", history},
+                            {"counters", counters_.toJson()},
+                            {"recent_events", events}};
+        return safeDump(document) + "\n";
+    };
+    // Never write a file load() would refuse: shed history, then recent
+    // events, then old per-record events, before giving up.
+    std::string payload = build();
+    while (payload.size() > kMaxStateBytes) {
+        if (!history_.empty()) {
+            history_.erase(history_.begin(), history_.begin() + static_cast<long>((history_.size() + 1) / 2));
+        } else if (!recentEvents_.empty()) {
+            recentEvents_.clear();
+        } else {
+            bool trimmed = false;
+            for (auto& [id, record] : records_) {
+                (void)id;
+                while (record.events.size() > kMaxHistoryEvents) {
+                    record.events.pop_front();
+                    trimmed = true;
+                }
+            }
+            if (!trimmed) {
+                error = "host maintenance state would exceed " + std::to_string(kMaxStateBytes / (1024 * 1024)) + " MiB";
+                return false;
+            }
+        }
+        payload = build();
     }
-    Json history = Json::array();
-    for (const auto& item : history_) history.push_back(item);
-    Json events = Json::array();
-    for (const auto& item : recentEvents_) events.push_back(item);
-    const Json document{{"schema_version", 1},
-                        {"saved_at_ms", now()},
-                        {"records", records},
-                        {"history", history},
-                        {"counters", counters_.toJson()},
-                        {"recent_events", events}};
-    const std::string payload = document.dump(2) + "\n";
-    const std::filesystem::path target(config_.statePath);
-    const std::filesystem::path directory = target.parent_path();
     const std::string temp = config_.statePath + ".tmp-" + randomHex(8);
     const int fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) {
@@ -679,11 +897,36 @@ bool Engine::persistLocked(std::string& error) {
         ::unlink(temp.c_str());
         return false;
     }
-    const int dirFd = ::open(directory.empty() ? "." : directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dirFd >= 0) {
-        ::fsync(dirFd);
-        ::close(dirFd);
+    fsyncDirectoryOf(config_.statePath);
+    return writeMarkerLocked(error);
+}
+
+bool Engine::writeMarkerLocked(std::string& error) {
+    if (markerPresent_) return true;
+    const std::string markerPath = config_.markerPath.empty() ? config_.statePath + ".marker" : config_.markerPath;
+    const int fd = ::open(markerPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        if (errno == EEXIST) {
+            markerPresent_ = true;
+            return true;
+        }
+        error = "host maintenance marker " + markerPath + " could not be written: " + std::strerror(errno);
+        return false;
     }
+    const Json marker{{"schema_version", 1},
+                      {"state_path", config_.statePath},
+                      {"created_at_ms", now()},
+                      {"note", "Written by NMC host maintenance with the first persisted state. While it exists, a "
+                               "missing state file holds every host. Remove it only once no host is drained."}};
+    const bool written = writeFully(fd, safeDump(marker, 2) + "\n") && ::fsync(fd) == 0;
+    ::close(fd);
+    if (!written) {
+        ::unlink(markerPath.c_str());
+        error = "host maintenance marker " + markerPath + " could not be written";
+        return false;
+    }
+    fsyncDirectoryOf(markerPath);
+    markerPresent_ = true;
     return true;
 }
 
@@ -695,7 +938,7 @@ void Engine::event(Record& record, const std::string& type, const std::string& m
               {"state", stateName(record.state)},
               {"phase", record.phase},
               {"message", bounded(message)}};
-    if (!detail.empty()) item["detail"] = std::move(detail);
+    if (!detail.empty()) item["detail"] = boundedJson(detail, kMaxEventDetailBytes);
     record.events.push_back(item);
     while (record.events.size() > kMaxEventsPerRecord) record.events.pop_front();
     ports_.emitEvent(item);
@@ -779,7 +1022,7 @@ Json Engine::capacityCheck(const HostConfig& host) const {
     std::vector<std::string> openHosts;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        openHosts = openHostsLocked();
+        openHosts = slotHostsLocked();
     }
     Json result{{"sufficient", true}, {"rules", Json::array()}, {"blockers", Json::array()}};
     for (const auto& rule : config_.capacityRules) {
@@ -904,8 +1147,11 @@ Engine::Response Engine::start(const Json& request, const std::string& requested
     std::vector<std::string> openBefore;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        openBefore = openHostsLocked();
+        openBefore = slotHostsLocked();
     }
+    // The BMC guard (server gate and IPMI watchdog) matches by device id, so
+    // the host id must be one the device inventory knows.
+    const std::string inventory = ports_.inventoryPresence(hostId);
     const Json capacity = capacityCheck(*host);
     const Json plan = ports_.describePlan(*host, *action, units);
 
@@ -913,11 +1159,18 @@ Engine::Response Engine::start(const Json& request, const std::string& requested
     Json blockers = Json::array();
     if (!config_.enabled) blockers.push_back("Host maintenance is disabled (NMC_HOST_MAINTENANCE_ENABLED is not true).");
     if (stateUnavailable_) blockers.push_back("Host maintenance state is unavailable: " + stateError_);
+    if (inventory == "absent") {
+        blockers.push_back("Host " + hostId + " is not a device in the inventory, so BMC power actions could not be held for it.");
+    } else if (inventory == "unavailable") {
+        blockers.push_back("The device inventory cannot be read, so it is unknown whether BMC power actions can be held for " + hostId + ".");
+    }
     const auto existing = records_.find(hostId);
     if (existing != records_.end() && existing->second.open()) {
         blockers.push_back("Host " + hostId + " is already under maintenance " + existing->second.maintenanceId + ".");
+    } else if (existing != records_.end() && existing->second.occupiesSlot()) {
+        blockers.push_back("Host " + hostId + " was released with residual holds; confirm their cleanup first.");
     }
-    const std::vector<std::string> openHosts = openHostsLocked();
+    const std::vector<std::string> openHosts = slotHostsLocked();
     if (openHosts.size() >= static_cast<size_t>(config_.maxConcurrentHosts)) {
         blockers.push_back("Only " + std::to_string(config_.maxConcurrentHosts) + " host(s) may be under maintenance at a time.");
     }
@@ -927,6 +1180,7 @@ Engine::Response Engine::start(const Json& request, const std::string& requested
               {"units", units},
               {"capacity", capacity},
               {"plan", plan},
+              {"inventory", inventory},
               {"hosts_under_maintenance", openHosts},
               {"blockers", blockers}};
     if (dryRun) {
@@ -936,8 +1190,20 @@ Engine::Response Engine::start(const Json& request, const std::string& requested
     }
     if (!config_.enabled) return reply(423, "Host maintenance is disabled by policy.", data, "host_maintenance_disabled");
     if (stateUnavailable_) return reply(503, "Host maintenance state is unavailable.", data, "state_unavailable");
+    if (inventory == "absent") {
+        return reply(409, "Host " + hostId + " is not in the device inventory; fix the host id so BMC power actions can be held.",
+                     data, "host_not_in_inventory");
+    }
+    if (inventory == "unavailable") {
+        return reply(503, "The device inventory cannot be read; maintenance does not start without it.", data,
+                     "device_inventory_unavailable");
+    }
     if (existing != records_.end() && existing->second.open()) {
         return reply(409, "Host " + hostId + " is already under maintenance.", data, "host_already_in_maintenance");
+    }
+    if (existing != records_.end() && existing->second.occupiesSlot()) {
+        return reply(409, "Host " + hostId + " was released with residual holds; abort with confirm_cleanup once they are undone.",
+                     data, "cleanup_unconfirmed");
     }
     if (openHosts.size() >= static_cast<size_t>(config_.maxConcurrentHosts)) {
         counters_.refusedBusy++;
@@ -966,7 +1232,11 @@ Engine::Response Engine::start(const Json& request, const std::string& requested
     record.state = State::Active;
     record.phase = "cordon_pending";
     event(record, "started", "Maintenance accepted: " + actionText + " on " + hostId + " (" + reason + ").",
-          Json{{"capacity", capacity}});
+          Json{{"capacity", capacity}, {"inventory", inventory}});
+    if (inventory == "no_inventory") {
+        event(record, "inventory_not_configured",
+              "No device inventory is configured, so no BMC power action can run; the power-action guard has nothing to match.");
+    }
 
     std::optional<Record> previous;
     if (existing != records_.end()) previous = existing->second;
@@ -974,7 +1244,12 @@ Engine::Response Engine::start(const Json& request, const std::string& requested
     const std::deque<Json> previousHistory = history_;
     const std::deque<Json> previousEvents = recentEvents_;
     if (previous) {
-        history_.push_back(previous->toJson());
+        Json entry = previous->toJson();
+        if (entry["events"].is_array() && entry["events"].size() > kMaxHistoryEvents) {
+            entry["events"].erase(entry["events"].begin(),
+                                  entry["events"].begin() + static_cast<long>(entry["events"].size() - kMaxHistoryEvents));
+        }
+        history_.push_back(std::move(entry));
         while (history_.size() > kMaxHistory) history_.pop_front();
     }
     records_[hostId] = record;
@@ -998,12 +1273,41 @@ Engine::Response Engine::abort(const Json& request) {
     const std::string hostId = stringField(request, "host_id");
     const std::string maintenanceId = stringField(request, "maintenance_id");
     const std::string reason = stringField(request, "reason");
+    bool confirmCleanup = false;
+    if (request.contains("confirm_cleanup")) {
+        if (!request["confirm_cleanup"].is_boolean()) return reply(400, "confirm_cleanup must be a boolean.", {}, "invalid_request");
+        confirmCleanup = request["confirm_cleanup"].get<bool>();
+    }
     if (!safeIdentifier(hostId, 63) || !printableText(reason, 8, 512) || (!maintenanceId.empty() && !safeIdentifier(maintenanceId))) {
         return reply(400, "host_id and a reason of 8-512 printable characters are required.", {}, "invalid_request");
     }
     std::lock_guard<std::mutex> lock(mutex_);
     if (stateUnavailable_) return reply(503, "Host maintenance state is unavailable: " + stateError_, {}, "state_unavailable");
     auto it = records_.find(hostId);
+    if (confirmCleanup) {
+        // The operator states that what a released operation left drained or
+        // cordoned has been undone: the host's slot is freed.
+        if (it == records_.end() || it->second.open() || !it->second.occupiesSlot()) {
+            return reply(409, "Host " + hostId + " has no released operation with residual holds to confirm.", {}, "nothing_to_confirm");
+        }
+        Record& released = it->second;
+        if (!maintenanceId.empty() && maintenanceId != released.maintenanceId) {
+            return reply(409, "maintenance_id does not match the released operation on " + hostId + ".", {}, "maintenance_id_mismatch");
+        }
+        const Record before = released;
+        released.cleanupConfirmed = true;
+        event(released, "cleanup_confirmed", "An operator confirmed the residual holds were undone: " + reason,
+              Json{{"residual_holds", released.residualHolds}});
+        released.updatedAtMs = now();
+        released.version++;
+        publishNewEventsLocked(before, released);
+        std::string error;
+        if (!persistLocked(error)) {
+            released = before;
+            return reply(503, "The confirmation was not applied because its state could not be persisted: " + error, {}, "state_unavailable");
+        }
+        return reply(200, "Cleanup confirmed; " + hostId + " no longer holds a maintenance slot.", Json{{"maintenance", recordView(released)}});
+    }
     if (it == records_.end() || !it->second.open()) return reply(409, "Host " + hostId + " is not under maintenance.", {}, "not_in_maintenance");
     Record& record = it->second;
     if (!maintenanceId.empty() && maintenanceId != record.maintenanceId) {
@@ -1017,17 +1321,24 @@ Engine::Response Engine::abort(const Json& request) {
         // A failed operation is released as it stands: the host and the
         // schedulers keep whatever the record still holds, so an operator can
         // bring the host back deliberately. Nothing is retried in a loop.
-        Json stillHeld = Json::array();
+        // Until the operator confirms that cleanup, the host keeps its slot
+        // and provides no capacity (power actions are no longer held).
+        std::vector<std::string> stillHeld;
         if (record.hostDrainInvoked) stillHeld.push_back("host wrapper drain (run the wrapper's undrain)");
         if (held(record.slurm)) stillHeld.push_back("Slurm node " + (findHost(hostId) ? findHost(hostId)->slurmNode : hostId) + " drained with reason " + slurmReason(record));
         if (held(record.k8s)) stillHeld.push_back("Kubernetes node cordoned");
         if (held(record.aarnn)) stillHeld.push_back("AARNN placement exclusion");
         record.abortRequested = true;
         record.abortReason = reason;
+        record.residualHolds = stillHeld;
+        record.cleanupConfirmed = false;
         event(record, "released", "Failed maintenance released by an operator without rollback: " + reason, Json{{"still_held", stillHeld}});
         closeRecord(record, State::Aborted, "released");
         data["still_held"] = stillHeld;
-        message = "Failed maintenance released without touching the host; undo anything still held by hand.";
+        message = stillHeld.empty()
+                          ? "Failed maintenance released; nothing was left held."
+                          : "Failed maintenance released without touching the host. Undo what is still held by hand, then "
+                            "abort again with confirm_cleanup to free the maintenance slot.";
         status = 200;
     } else if (record.abortRequested) {
         return reply(200, "Abort already requested.", recordView(record));
@@ -1075,6 +1386,13 @@ Engine::Response Engine::resume(const Json& request) {
         return reply(400, "force overrides the host's policy refusals: give a reason (8-512 characters) for the record.",
                      {}, "invalid_request");
     }
+    // Running the action again needs a drained host and enough capacity, as
+    // when it started: check capacity now (outside the lock) and re-verify
+    // the drain before the action runs.
+    Json capacity;
+    if (from == "action") {
+        if (const HostConfig* host = findHost(hostId)) capacity = capacityCheck(*host);
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     if (stateUnavailable_) return reply(503, "Host maintenance state is unavailable: " + stateError_, {}, "state_unavailable");
     if (!config_.enabled) return reply(423, "Host maintenance is disabled by policy.", {}, "host_maintenance_disabled");
@@ -1086,16 +1404,19 @@ Engine::Response Engine::resume(const Json& request) {
     }
     if (busy_.count(hostId)) return reply(409, "A step is running on " + hostId + "; retry shortly.", {}, "step_in_progress");
     const Record before = record;
-    if (force && !(record.state == State::Failed
-                   && (record.failureStage == "drain_refused" || record.failureStage == "release" || record.failureStage == "rollback"))) {
-        return reply(409, "force only applies after the host wrapper refused (failure stages drain_refused, release, rollback).",
+    // Force answers one refusal: the wrapper's last run of a verb exited 12.
+    // Any other failure (unhealthy units, errors, timeouts) is not a policy
+    // refusal, and force would not help it.
+    if (force && !(record.state == State::Failed && !record.refusedVerb.empty())) {
+        return reply(409, "force only applies right after the host wrapper refused a drain or undrain (exit 12).",
                      recordView(record), "force_not_applicable");
     }
     if (force) {
-        record.force = true;
+        record.forceVerb = record.refusedVerb;
         record.forceReason = bounded(reason);
-        event(record, "force_granted", "An operator granted --force for the host wrapper (it overrides policy refusals only; "
-                                       "busy and failover checks still apply): " + reason);
+        event(record, "force_granted", "An operator granted --force for the host wrapper's " + record.forceVerb
+                                       + " (it overrides that policy refusal only; busy and failover checks still apply, "
+                                         "and it ends when the forced call succeeds): " + reason);
     }
     if (record.state == State::Maintenance && record.action == ActionType::ManualHold) {
         enterState(record, State::Rejoining, "health_check", now() + config_.healthTimeoutMs);
@@ -1110,6 +1431,7 @@ Engine::Response Engine::resume(const Json& request) {
         } else if (stage == "drain_refused" && force) {
             enterState(record, State::Draining, "verifying", now() + config_.drainTimeoutMs);
         } else if (stage == "drain_refused") {
+            record = before;
             return reply(409, "The host's policy refused the drain. Resume with force (and a reason) to override it, "
                               "resume from rollback to bring the host back, or abort to release it as it stands.",
                          recordView(record), "not_resumable");
@@ -1118,22 +1440,33 @@ Engine::Response Engine::resume(const Json& request) {
             record.rollbackDeadlineAtMs = now() + config_.healthTimeoutMs;
             enterState(record, record.failedFrom, "rolling_back", 0);
         } else if ((stage == "action" || stage == "action_timeout" || stage == "reboot_timeout") && from == "action") {
+            if (!capacity.is_object() || !capacity.value("sufficient", false)) {
+                counters_.refusedCapacity++;
+                record = before;
+                return reply(409, "The estate cannot absorb " + hostId + " for another action right now; resume from rejoin "
+                                  "or abort instead.",
+                             Json{{"capacity", capacity}, {"maintenance", recordView(record)}}, "capacity_insufficient");
+            }
             record.bootIdBefore.clear();
             record.rebootAttempts = 0;
             record.rebootIssuedAtMs = 0;
-            enterState(record, State::Maintenance, "action_pending",
-                       now() + (record.action == ActionType::Reboot ? config_.rebootTimeoutMs : config_.actionTimeoutMs));
+            // Back through the drain check: anything that started on the host
+            // since the failure must leave again before the action reruns.
+            enterState(record, State::Draining, "verifying", now() + config_.drainTimeoutMs);
+            event(record, "drain_reverify", "Re-verifying the drain before the action runs again.", Json{{"capacity", capacity}});
         } else if (stage == "action" || stage == "action_timeout" || stage == "reboot_timeout"
                    || stage == "rejoin_health" || stage == "release") {
             record.healthAttempts = 0;
             enterState(record, State::Rejoining, "health_check", now() + config_.healthTimeoutMs);
         } else {
+            record = before;
             return reply(409, "A failure at " + stage + " cannot be resumed; abort it and act by hand.", recordView(record), "not_resumable");
         }
         event(record, "resumed", "Failed maintenance resumed by an operator from " + stage + ".");
         record.failureStage.clear();
         record.failureReason.clear();
     } else {
+        record = before;
         return reply(409, "Only a failed operation or a manual hold can be resumed.", recordView(record), "nothing_to_resume");
     }
     record.updatedAtMs = now();
@@ -1197,6 +1530,10 @@ Json Engine::list() const {
             entry["action"] = actionName(it->second.action);
             entry["outcome"] = it->second.outcome;
             entry["updated_at_ms"] = it->second.updatedAtMs;
+            if (!open && it->second.occupiesSlot()) {
+                entry["cleanup_pending"] = true;
+                entry["residual_holds"] = it->second.residualHolds;
+            }
         }
         hosts.push_back(entry);
     }
@@ -1205,6 +1542,7 @@ Json Engine::list() const {
     for (size_t i = first; i < recentEvents_.size(); ++i) events.push_back(recentEvents_[i]);
     Json metrics = counters_.toJson();
     metrics["open_operations"] = openCountLocked();
+    metrics["slots_in_use"] = slotHostsLocked().size();
     metrics["hosts_by_state"] = byState;
     Json data{{"enabled", config_.enabled},
               {"state_available", !stateUnavailable_},
@@ -1222,24 +1560,50 @@ Json Engine::list() const {
     return data;
 }
 
-std::string Engine::powerActionBlocker(const std::string& deviceId) {
+std::string Engine::powerActionBlocker(const std::string& deviceId, const std::vector<std::string>& alsoAffected) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (stateUnavailable_ && findHost(deviceId)) {
+    if (stateUnavailable_) {
+        // Which hosts are under maintenance is unknown, and the policy may
+        // not have loaded either: hold every device, not only configured ones.
         counters_.watchdogSuppressed++;
         return "Host maintenance state is unavailable (" + stateError_ + "); power actions on " + deviceId
-               + " are held until it is repaired, because the host may be down on purpose.";
+               + " are held until it is repaired, because a host may be down on purpose.";
     }
-    const auto it = records_.find(deviceId);
-    if (it == records_.end() || !it->second.open()) return {};
-    counters_.watchdogSuppressed++;
-    Record& record = it->second;
-    if (record.events.empty() || record.events.back().value("type", std::string{}) != "power_action_suppressed") {
-        event(record, "power_action_suppressed", "A BMC power action was refused: the host is under planned maintenance.");
-        recentEvents_.push_back(record.events.back());
-        while (recentEvents_.size() > kMaxRecentEvents) recentEvents_.pop_front();
+    // A controller powers every device it manages: a chassis action for one
+    // of them power-cycles a sibling under maintenance too.
+    std::vector<std::string> devices{deviceId};
+    for (const auto& id : alsoAffected) {
+        if (std::find(devices.begin(), devices.end(), id) == devices.end()) devices.push_back(id);
     }
-    return "Host " + deviceId + " is under planned maintenance " + record.maintenanceId + " (state "
-           + stateName(record.state) + "); BMC power actions are held until it completes or an operator aborts it.";
+    for (const auto& id : devices) {
+        const auto it = records_.find(id);
+        if (it == records_.end() || !it->second.open()) continue;
+        counters_.watchdogSuppressed++;
+        Record& record = it->second;
+        if (record.events.empty() || record.events.back().value("type", std::string{}) != "power_action_suppressed") {
+            event(record, "power_action_suppressed",
+                  id == deviceId ? "A BMC power action was refused: the host is under planned maintenance."
+                                 : "A BMC power action on " + deviceId + " was refused: its controller also powers this host, "
+                                   "which is under planned maintenance.");
+            recentEvents_.push_back(record.events.back());
+            while (recentEvents_.size() > kMaxRecentEvents) recentEvents_.pop_front();
+        }
+        if (id == deviceId) {
+            return "Host " + deviceId + " is under planned maintenance " + record.maintenanceId + " (state "
+                   + stateName(record.state) + "); BMC power actions are held until it completes or an operator aborts it.";
+        }
+        return "The controller of " + deviceId + " also powers " + id + ", which is under planned maintenance "
+               + record.maintenanceId + " (state " + stateName(record.state) + "); its power actions are held.";
+    }
+    return {};
+}
+
+std::vector<std::string> Engine::hostsMissingFromInventory() {
+    std::vector<std::string> missing;
+    for (const auto& host : config_.hosts) {
+        if (ports_.inventoryPresence(host.id) == "absent") missing.push_back(host.id);
+    }
+    return missing;
 }
 
 // ---------------------------------------------------------------------------
@@ -1275,15 +1639,32 @@ void Engine::tick() {
             record = it->second;
             busy_.insert(id);
         }
-        const HostConfig* host = findHost(id);
-        if (!host) {
-            fail(record, "config", "host " + id + " is no longer in the maintenance configuration");
-            commit(record);
-        } else {
-            advance(record, *host);
+        // The host is released for resume whatever happens in the step.
+        struct BusyRelease {
+            std::function<void()> release;
+            ~BusyRelease() { release(); }
+        } busyRelease{[this, &id] {
+            std::lock_guard<std::mutex> lock(mutex_);
+            busy_.erase(id);
+        }};
+        try {
+            const HostConfig* host = findHost(id);
+            if (!host) {
+                fail(record, "config", "host " + id + " is no longer in the maintenance configuration");
+                commit(record);
+            } else {
+                advance(record, *host);
+            }
+        } catch (const std::exception& exception) {
+            // Nothing was committed past the last persisted step; the next
+            // tick retries from there. Other hosts still advance.
+            Json item{{"ts_ms", now()}, {"host_id", id}, {"type", "tick_error"},
+                      {"message", bounded(std::string("A maintenance step raised an error: ") + exception.what())}};
+            ports_.emitEvent(item);
+            std::lock_guard<std::mutex> lock(mutex_);
+            recentEvents_.push_back(item);
+            while (recentEvents_.size() > kMaxRecentEvents) recentEvents_.pop_front();
         }
-        std::lock_guard<std::mutex> lock(mutex_);
-        busy_.erase(id);
     }
 }
 
@@ -1348,23 +1729,39 @@ void Engine::stepCordon(Record& record, const HostConfig& host) {
         }
         if (!commit(record)) return;
     }
+    if (record.k8s.status == "none" && (host.k8sNode.empty() || !config_.kubernetesEnabled)) {
+        record.k8s = {"skipped", host.k8sNode.empty() ? "not a Kubernetes node" : "Kubernetes integration disabled"};
+        if (!commit(record)) return;
+    }
     if (record.k8s.status == "none") {
-        if (host.k8sNode.empty() || !config_.kubernetesEnabled) {
-            record.k8s = {"skipped", host.k8sNode.empty() ? "not a Kubernetes node" : "Kubernetes integration disabled"};
-        } else {
-            const StepResult result = ports_.k8sCordon(host);
-            if (!result.isOk()) {
-                record.k8s = {"failed", bounded(result.detail)};
-                event(record, "k8s_cordon_failed", "Kubernetes cordon of " + host.k8sNode + " failed: " + result.detail);
-                rollback(record, host, "Kubernetes cordon failed: " + result.detail);
-                return;
-            }
-            const bool preExisting = result.evidence.value("pre_existing", false);
-            record.k8s = {preExisting ? "pre_existing" : "cordoned", bounded(result.detail)};
-            event(record, "k8s_cordoned", preExisting
-                    ? "Kubernetes node " + host.k8sNode + " was already unschedulable; it will be left cordoned."
-                    : "Kubernetes node " + host.k8sNode + " cordoned.");
+        const StepResult read = ports_.k8sNodeUnschedulable(host);
+        if (!read.isOk()) {
+            record.k8s = {"failed", bounded(read.detail)};
+            event(record, "k8s_cordon_failed", "Kubernetes node " + host.k8sNode + " could not be read: " + read.detail);
+            rollback(record, host, "Kubernetes node read failed: " + read.detail);
+            return;
         }
+        if (read.evidence.value("unschedulable", false)) {
+            record.k8s = {"pre_existing", bounded(read.detail)};
+            event(record, "k8s_cordoned", "Kubernetes node " + host.k8sNode + " was already unschedulable; it will be left cordoned.");
+        } else {
+            // Write-ahead: the node was schedulable, so the cordon about to
+            // run is ours to undo, even if Continuum stops before recording it.
+            record.k8s = {"cordon_pending", "schedulable before; cordoning"};
+        }
+        if (!commit(record)) return;
+    }
+    if (record.k8s.status == "cordon_pending") {
+        const StepResult result = ports_.k8sCordon(host);
+        if (!result.isOk()) {
+            // Still cordon_pending: the rollback uncordons, which is right
+            // whether or not the failed call took effect.
+            event(record, "k8s_cordon_failed", "Kubernetes cordon of " + host.k8sNode + " failed: " + result.detail);
+            rollback(record, host, "Kubernetes cordon failed: " + result.detail);
+            return;
+        }
+        record.k8s = {"cordoned", bounded(result.detail)};
+        event(record, "k8s_cordoned", "Kubernetes node " + host.k8sNode + " cordoned.");
         if (!commit(record)) return;
     }
     if (record.aarnn.status == "none") {
@@ -1406,7 +1803,7 @@ void Engine::stepDrain(Record& record, const HostConfig& host) {
         record.hostDrainInvoked = true;
         record.phase = "host_drain";
         if (!commit(record)) return;
-        const StepResult result = ports_.hostDrain(host, record.maintenanceId, record.force);
+        const StepResult result = wrapperDrain(record, host, true);
         record.lastEvidence = Json{{"host_drain", {{"outcome", outcomeName(result.outcome)}, {"detail", bounded(result.detail)}, {"evidence", result.evidence}}}};
         if (result.outcome == StepResult::Outcome::Refused) {
             escalateDrainRefusal(record, result);
@@ -1457,7 +1854,7 @@ void Engine::stepDraining(Record& record, const HostConfig& host) {
     };
     bool hardFailure = false;
     std::string failure;
-    const StepResult hostResult = ports_.hostDrained(host, record.force);
+    const StepResult hostResult = wrapperDrain(record, host, false);
     if (hostResult.outcome == StepResult::Outcome::Refused) {
         record.lastEvidence = Json{{"host", {{"outcome", "refused"}, {"detail", bounded(hostResult.detail)}, {"evidence", hostResult.evidence}}}};
         escalateDrainRefusal(record, hostResult);
@@ -1548,10 +1945,25 @@ void Engine::stepAction(Record& record, const HostConfig& host) {
     }
     switch (record.action) {
         case ActionType::RestartUnits: {
-            record.phase = "restarting_units";
-            if (!commit(record)) return;
+            for (const auto& unit : record.units) {
+                if (!contains(host.units, unit)) {
+                    fail(record, "config", "unit " + unit + " is not in the host's configured units");
+                    commit(record);
+                    return;
+                }
+            }
+            if (record.phase != "restarting_units") {
+                record.phase = "restarting_units";
+                if (!commit(record)) return;
+            }
             const StepResult result = ports_.restartUnits(host, record.units);
             record.lastEvidence = Json{{"restart_units", {{"outcome", outcomeName(result.outcome)}, {"detail", bounded(result.detail)}, {"evidence", result.evidence}}}};
+            if (result.outcome == StepResult::Outcome::Pending) {
+                // A run is still in flight (the host lock is held, or our ssh
+                // was cut while the host kept going): wait, bounded by the
+                // action deadline, and never start a second run beside it.
+                return;
+            }
             if (!result.isOk()) {
                 fail(record, "action", "unit restart failed: " + result.detail);
             } else {
@@ -1563,10 +1975,13 @@ void Engine::stepAction(Record& record, const HostConfig& host) {
         }
         case ActionType::Upgrade: {
             if (!record.upgradeApplied) {
-                record.phase = "upgrading";
-                if (!commit(record)) return;
+                if (record.phase != "upgrading") {
+                    record.phase = "upgrading";
+                    if (!commit(record)) return;
+                }
                 const StepResult result = ports_.applyUpgrades(host);
                 record.lastEvidence = Json{{"upgrade", {{"outcome", outcomeName(result.outcome)}, {"detail", bounded(result.detail)}, {"evidence", result.evidence}}}};
+                if (result.outcome == StepResult::Outcome::Pending) return;  // in flight or locked; the deadline bounds it
                 if (!result.isOk()) {
                     fail(record, "action", "upgrade failed: " + result.detail);
                     commit(record);
@@ -1615,6 +2030,18 @@ void Engine::stepReboot(Record& record, const HostConfig& host) {
         record.rebootAttempts++;
         if (!commit(record)) return;
         const StepResult result = ports_.reboot(host);
+        if (result.outcome == StepResult::Outcome::Pending && result.evidence.value("lock_busy", false)) {
+            // A quiet restart, drain or upgrade holds the host lock: the
+            // reboot did not run. Try again next tick; the deadline bounds it.
+            record.phase = "reboot_pending";
+            record.rebootAttempts--;
+            record.rebootIssuedAtMs = 0;
+            if (record.events.empty() || record.events.back().value("type", std::string{}) != "reboot_deferred") {
+                event(record, "reboot_deferred", "The reboot waits: another run holds the host's maintenance lock.");
+            }
+            commit(record);
+            return;
+        }
         if (result.outcome == StepResult::Outcome::Failed || result.outcome == StepResult::Outcome::Unsupported) {
             fail(record, "action", "systemctl reboot failed: " + result.detail);
             commit(record);
@@ -1676,11 +2103,11 @@ void Engine::stepRejoin(Record& record, const HostConfig& host) {
         // The wrapper's undrain starts the units in reverse drain order and
         // waits for each to be healthy. Not healthy yet is retried until the
         // health deadline, then the operation stops (Failed) and stays there.
-        const StepResult result = ports_.hostUndrain(host, record.force);
+        const StepResult result = wrapperUndrain(record, host);
         record.lastEvidence = Json{{"undrain", {{"outcome", outcomeName(result.outcome)}, {"detail", bounded(result.detail)}, {"evidence", result.evidence}}}};
         if (result.outcome == StepResult::Outcome::Refused) {
             fail(record, "release", "the host wrapper refuses to undrain: " + result.detail
-                                        + ". Resolve it by hand, or resume with --force as an explicit operator decision.");
+                                        + ". Resolve it by hand, or resume with force as an explicit operator decision.");
             commit(record);
             return;
         }
@@ -1766,6 +2193,31 @@ void Engine::escalateDrainRefusal(Record& record, const StepResult& result) {
     commit(record);
 }
 
+StepResult Engine::wrapperDrain(Record& record, const HostConfig& host, bool first) {
+    const bool force = record.forceVerb == "drain";
+    const StepResult result = first ? ports_.hostDrain(host, record.maintenanceId, force) : ports_.hostDrained(host, force);
+    noteWrapperOutcome(record, "drain", result);
+    return result;
+}
+
+StepResult Engine::wrapperUndrain(Record& record, const HostConfig& host) {
+    const StepResult result = ports_.hostUndrain(host, record.forceVerb == "undrain");
+    noteWrapperOutcome(record, "undrain", result);
+    return result;
+}
+
+void Engine::noteWrapperOutcome(Record& record, const std::string& verb, const StepResult& result) {
+    if (result.outcome == StepResult::Outcome::Refused) {
+        record.refusedVerb = verb;
+        return;
+    }
+    record.refusedVerb.clear();
+    if (result.isOk() && record.forceVerb == verb) {
+        record.forceVerb.clear();
+        event(record, "force_consumed", "The forced " + verb + " succeeded; later wrapper calls run without --force.");
+    }
+}
+
 void Engine::rollback(Record& record, const HostConfig& host, const std::string& why) {
     if (!record.rollingBack) {
         // Write-ahead: a restart of Continuum resumes the rollback, never the
@@ -1784,7 +2236,7 @@ void Engine::rollback(Record& record, const HostConfig& host, const std::string&
         else problems.push_back(what + ": " + result.detail);
     };
     if (record.hostDrainInvoked) {
-        const StepResult result = ports_.hostUndrain(host, record.force);
+        const StepResult result = wrapperUndrain(record, host);
         if (result.isOk()) {
             record.hostDrainInvoked = false;
             event(record, "host_undrained", "Host wrapper undrained the protected units.", result.evidence);

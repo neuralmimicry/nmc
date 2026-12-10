@@ -6,6 +6,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace NMC::Server {
 
@@ -44,11 +45,20 @@ public:
 
     /**
      * Install a check consulted before every controller power action. It
-     * returns a non-empty reason to refuse the action for a device id, for
-     * example while the host is under planned maintenance. An empty function
-     * removes the check.
+     * receives the target device id and every device the controller manages
+     * (a chassis action powers them all), and returns a non-empty reason to
+     * refuse, for example while one of them is under planned maintenance. An
+     * empty function removes the check.
      */
-    void setPowerActionGate(std::function<std::string(const std::string&)> gate);
+    using PowerActionGate = std::function<std::string(const std::string& deviceId, const std::vector<std::string>& managed)>;
+    void setPowerActionGate(PowerActionGate gate);
+
+    /**
+     * Whether the verified inventory has a device with this id: "present",
+     * "absent", "no_inventory" (no inventory path is configured, so no power
+     * action can run) or "unavailable" (configured but unreadable or invalid).
+     */
+    std::string inventoryPresence(const std::string& deviceId) const;
 
 private:
     struct Inventory {
@@ -75,7 +85,7 @@ private:
 
     std::string inventoryPath_;
     mutable std::mutex actionMutex_;
-    std::function<std::string(const std::string&)> powerActionGate_; // guarded by actionMutex_
+    PowerActionGate powerActionGate_; // guarded by actionMutex_
 };
 
 } // namespace NMC::Server

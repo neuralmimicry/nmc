@@ -20,12 +20,27 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <sys/types.h>
 #include <thread>
 #include <vector>
 
 namespace NMC::Server::HostMaintenance {
 
 using Json = nlohmann::json;
+
+// Text helpers shared with the adapters. Everything the engine stores, emits
+// or serialises is valid UTF-8, so serialising can never throw.
+bool validUtf8(const std::string& value);
+/// Replace every invalid UTF-8 sequence with U+FFFD.
+std::string sanitizeUtf8(const std::string& value);
+/// The first at most @p maxBytes bytes, cut on a code-point boundary.
+std::string truncateUtf8(const std::string& value, size_t maxBytes);
+/// The last at most @p maxBytes bytes, cut on a code-point boundary.
+std::string tailUtf8(const std::string& value, size_t maxBytes);
+/// Serialise without ever throwing: invalid UTF-8 is replaced with U+FFFD.
+std::string safeDump(const Json& value, int indent = -1);
+/// A policy or state file may be owned only by root or by the server's user.
+bool trustedOwner(uid_t owner, uid_t self);
 
 /// Lifecycle of one maintenance operation. A host that is not under
 /// maintenance has no open record and is "active".
@@ -102,6 +117,12 @@ struct Config {
     std::vector<HostConfig> hosts;
     AutomationPolicy automation;
     std::string statePath;
+    /// Written next to the first persisted state and never removed by
+    /// Continuum. A missing state file while the marker exists, or a marker
+    /// naming another state path, means state was lost: every host is held.
+    /// Default: <statePath>.marker. Put it in another directory to also catch
+    /// a wiped state directory.
+    std::string markerPath;
 };
 
 /// Parse the engine part of the configuration document. Adapter settings
@@ -143,8 +164,11 @@ public:
     virtual StepResult slurmDrained(const HostConfig& host) = 0;
     virtual StepResult slurmRelease(const HostConfig& host, const std::string& reason) = 0;
 
-    // Kubernetes. Cordon reports evidence.pre_existing=true for a node that
-    // was already unschedulable. Drain evicts (PodDisruptionBudgets apply).
+    // Kubernetes. Unschedulable reads the node (evidence.unschedulable), so
+    // the engine can record before cordoning that the node was schedulable
+    // and therefore is its own to uncordon. Cordon only cordons. Drain evicts
+    // (PodDisruptionBudgets apply).
+    virtual StepResult k8sNodeUnschedulable(const HostConfig& host) = 0;
     virtual StepResult k8sCordon(const HostConfig& host) = 0;
     virtual StepResult k8sDrain(const HostConfig& host) = 0;
     virtual StepResult k8sRelease(const HostConfig& host) = 0;
@@ -185,6 +209,11 @@ public:
     /// unknown. Unknown never counts as healthy capacity.
     virtual std::optional<bool> hostHealthy(const HostConfig& host) = 0;
 
+    /// Whether the device inventory (the ids BMC power actions and the IPMI
+    /// watchdog use) knows @p hostId: present, absent, no_inventory (none is
+    /// configured, so no power action can run) or unavailable.
+    virtual std::string inventoryPresence(const std::string& hostId) = 0;
+
     /// Describe the exact commands a step would run (for dry runs).
     virtual Json describePlan(const HostConfig& host, ActionType action, const std::vector<std::string>& units) = 0;
 
@@ -195,7 +224,9 @@ public:
 /// Per-scheduler progress kept in the record so every step is idempotent
 /// and a restart resumes where it stopped.
 struct Mark {
-    /// none | cordoned | pre_existing | skipped | unsupported | released | failed
+    /// none | cordon_pending | cordoned | pre_existing | skipped | unsupported
+    /// | released | failed. cordon_pending is written before the cordon, once
+    /// the node was seen schedulable, so a restart knows the cordon is ours.
     std::string status{"none"};
     std::string detail;
 };
@@ -242,10 +273,20 @@ struct Record {
     std::string rollbackReason;
     int64_t rollbackDeadlineAtMs{0};
 
-    /// An operator's explicit override of the host policy's refusals (the
-    /// wrapper's --force), granted on resume after an escalation.
-    bool force{false};
+    /// The wrapper verb (drain or undrain) whose last run the host's policy
+    /// refused (exit 12). Cleared by any other wrapper outcome.
+    std::string refusedVerb;
+    /// An operator's explicit override of that refusal (the wrapper's
+    /// --force), granted on resume. It applies only to that verb and ends
+    /// when the forced call succeeds.
+    std::string forceVerb;
     std::string forceReason;
+
+    /// What a released (aborted-while-failed) operation left drained or
+    /// cordoned. Until an operator confirms the cleanup, the host keeps a
+    /// maintenance slot and provides no capacity.
+    std::vector<std::string> residualHolds;
+    bool cleanupConfirmed{false};
 
     std::string failureStage;
     std::string failureReason;
@@ -256,6 +297,8 @@ struct Record {
     int64_t version{0};
 
     bool open() const { return closedAtMs == 0; }
+    /// Open, or released with residual holds nobody has confirmed cleaned up.
+    bool occupiesSlot() const { return open() || (!residualHolds.empty() && !cleanupConfirmed); }
     Json toJson() const;
     static std::optional<Record> fromJson(const Json& value);
 };
@@ -301,9 +344,15 @@ public:
     Json list() const;
 
     /// Non-empty when a BMC/IPMI power action on @p deviceId must be refused
-    /// because the host is under planned maintenance (or the state is
-    /// unknown). Counts every suppression.
-    std::string powerActionBlocker(const std::string& deviceId);
+    /// because it, or any other device the same controller powers
+    /// (@p alsoAffected, the controller's manages list), is under planned
+    /// maintenance, or the state is unknown (then every device is held).
+    /// Counts every suppression.
+    std::string powerActionBlocker(const std::string& deviceId, const std::vector<std::string>& alsoAffected = {});
+
+    /// Configured hosts the device inventory does not know (empty when it
+    /// knows them all, or when no inventory is configured or readable).
+    std::vector<std::string> hostsMissingFromInventory();
 
     /// Advance every open operation by at most one step.
     void tick();
@@ -327,6 +376,7 @@ private:
     Counters counters_;
     bool stateUnavailable_{false};
     std::string stateError_;
+    bool markerPresent_{false};
     int64_t nextAutomationMs_{0};
     size_t automationCursor_{0};
 
@@ -341,7 +391,10 @@ private:
     const HostConfig* findHost(const std::string& id) const;
     size_t openCountLocked() const;
     std::vector<std::string> openHostsLocked() const;
+    std::vector<std::string> slotHostsLocked() const;
     bool persistLocked(std::string& error);
+    bool writePersistLocked(std::string& error);
+    bool writeMarkerLocked(std::string& error);
     void event(Record& record, const std::string& type, const std::string& message, Json detail = Json::object());
     void enterState(Record& record, State state, const std::string& phase, int64_t deadlineMs = 0);
     void closeRecord(Record& record, State state, const std::string& outcome);
@@ -360,6 +413,11 @@ private:
     void stepRejoin(Record& record, const HostConfig& host);
     void rollback(Record& record, const HostConfig& host, const std::string& why);
     void escalateDrainRefusal(Record& record, const StepResult& result);
+    /// Wrapper calls: force only for the verb an operator forced, and the
+    /// refusal bookkeeping that gates force.
+    StepResult wrapperDrain(Record& record, const HostConfig& host, bool first);
+    StepResult wrapperUndrain(Record& record, const HostConfig& host);
+    void noteWrapperOutcome(Record& record, const std::string& verb, const StepResult& result);
     bool commit(Record& record);
     void publishNewEventsLocked(const Record& before, const Record& after);
     void runAutomation();

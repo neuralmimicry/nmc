@@ -21,8 +21,14 @@
 namespace NMC::Server::HostMaintenance {
 namespace {
 
+// flock's exit code when the host lock is busy (EX_TEMPFAIL). None of the
+// locked commands (systemctl, apt-get) exits with it on its own.
+constexpr int kLockBusyExit = 75;
+
+// The last at most @p maximum bytes, valid UTF-8, cut on a code-point
+// boundary, with control characters (other than newlines) blanked.
 std::string boundedText(const std::string& value, size_t maximum = 400) {
-    std::string text = value.size() > maximum ? value.substr(value.size() - maximum) : value;
+    std::string text = tailUtf8(sanitizeUtf8(value), maximum);
     for (char& ch : text) {
         if (static_cast<unsigned char>(ch) < 0x20 && ch != '\n') ch = ' ';
     }
@@ -44,17 +50,22 @@ std::string readString(const Json& object, const char* key, const std::string& f
     return object[key].get<std::string>();
 }
 
-Json parseEvidence(const std::string& out) {
+Json parseEvidence(const std::string& raw) {
+    const std::string out = sanitizeUtf8(raw);
     const auto start = out.find('{');
     if (start != std::string::npos) {
         Json parsed = Json::parse(out.substr(start), nullptr, false);
         if (!parsed.is_discarded() && parsed.is_object()) {
-            if (parsed.dump().size() > 16384) return Json{{"truncated", true}};
+            if (safeDump(parsed).size() > 16384) return Json{{"truncated", true}};
             return parsed;
         }
     }
     if (out.empty()) return Json::object();
     return Json{{"output", boundedText(out)}};
+}
+
+bool lockBusy(const ProcessResult& result) {
+    return !result.spawnFailed && !result.timedOut && result.exitCode == kLockBusyExit;
 }
 
 std::string why(const ProcessResult& result) {
@@ -158,8 +169,14 @@ ProcessResult runProcess(const std::vector<std::string>& argv,
     ::posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
     ::posix_spawn_file_actions_adddup2(&actions, outPipe[1], STDOUT_FILENO);
     ::posix_spawn_file_actions_adddup2(&actions, errPipe[1], STDERR_FILENO);
+    // Its own process group: a timeout kills the command and what it started.
+    posix_spawnattr_t attributes;
+    ::posix_spawnattr_init(&attributes);
+    ::posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP);
+    ::posix_spawnattr_setpgroup(&attributes, 0);
     pid_t child = -1;
-    const int spawnError = ::posix_spawn(&child, argStorage.front().c_str(), &actions, nullptr, args.data(), env.data());
+    const int spawnError = ::posix_spawn(&child, argStorage.front().c_str(), &actions, &attributes, args.data(), env.data());
+    ::posix_spawnattr_destroy(&attributes);
     ::posix_spawn_file_actions_destroy(&actions);
     ::close(outPipe[1]);
     ::close(errPipe[1]);
@@ -175,18 +192,27 @@ ProcessResult runProcess(const std::vector<std::string>& argv,
         if (flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    // Once the command has exited, its output is read for a short grace only:
+    // a descendant that keeps the pipes open does not make it a timeout.
+    constexpr auto kDrainGrace = std::chrono::milliseconds(2000);
+    std::chrono::steady_clock::time_point drainUntil{};
     bool outOpen = true;
     bool errOpen = true;
     bool exited = false;
     int status = 0;
     std::array<char, 8192> buffer{};
     while (outOpen || errOpen || !exited) {
-        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
-        if (remaining <= 0) {
+        const auto current = std::chrono::steady_clock::now();
+        if (!exited && current >= deadline) {
+            // Not reaped yet, so the group id is still this command's.
             result.timedOut = true;
+            ::kill(-child, SIGKILL);
             ::kill(child, SIGKILL);
             break;
         }
+        if (exited && current >= drainUntil) break;  // never signal a reaped pid
+        const auto until = exited ? drainUntil : deadline;
+        const auto remaining = std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::milliseconds>(until - current).count());
         struct pollfd fds[2] = {{outOpen ? outPipe[0] : -1, POLLIN, 0}, {errOpen ? errPipe[0] : -1, POLLIN, 0}};
         ::poll(fds, 2, static_cast<int>(std::min<int64_t>(remaining, 200)));
         for (int index = 0; index < 2; ++index) {
@@ -205,12 +231,18 @@ ProcessResult runProcess(const std::vector<std::string>& argv,
                 break;
             }
         }
-        if (!exited && ::waitpid(child, &status, WNOHANG) == child) exited = true;
+        if (!exited && ::waitpid(child, &status, WNOHANG) == child) {
+            exited = true;
+            drainUntil = std::min(deadline, std::chrono::steady_clock::now() + kDrainGrace);
+            if (drainUntil <= std::chrono::steady_clock::now()) drainUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+        }
     }
     if (!exited) ::waitpid(child, &status, 0);
     ::close(outPipe[0]);
     ::close(errPipe[0]);
     if (!result.timedOut && WIFEXITED(status)) result.exitCode = WEXITSTATUS(status);
+    result.out = sanitizeUtf8(result.out);
+    result.err = sanitizeUtf8(result.err);
     return result;
 }
 
@@ -273,6 +305,12 @@ bool parseAdapterConfig(const Json& document, AdapterConfig& out, std::string& e
         || !readWrapperVerb(wrapper, "undrain", config.wrapperUndrain, error)
         || !readWrapperVerb(wrapper, "status", config.wrapperStatus, error)) {
         if (error.empty()) error = "host_wrapper.path and service_hook_path must be absolute paths";
+        return false;
+    }
+    config.flockPath = readString(wrapper, "flock_path", config.flockPath);
+    config.hostLockFile = readString(wrapper, "lock_file", config.hostLockFile);
+    if (!absolutePath(config.flockPath) || !absolutePath(config.hostLockFile)) {
+        error = "host_wrapper.flock_path and lock_file must be absolute paths";
         return false;
     }
     if (wrapper.contains("timeout_seconds")) {
@@ -384,6 +422,12 @@ std::vector<std::string> EstatePorts::sshArgv(const std::string& address, int po
             "-p", std::to_string(port),
             "-l", config_.sshUser,
             "--", address, command};
+}
+
+std::vector<std::string> EstatePorts::locked(const std::vector<std::string>& command) const {
+    std::vector<std::string> wrapped{config_.flockPath, "-n", "-E", std::to_string(kLockBusyExit), config_.hostLockFile};
+    wrapped.insert(wrapped.end(), command.begin(), command.end());
+    return wrapped;
 }
 
 std::vector<std::string> EstatePorts::sudo(std::vector<std::string> command) const {
@@ -547,14 +591,16 @@ std::vector<std::string> kubeEnvironment(const AdapterConfig& config) {
 }
 } // namespace
 
-StepResult EstatePorts::k8sCordon(const HostConfig& host) {
-    const auto env = kubeEnvironment(config_);
-    const ProcessResult read = runProcess(kubectl({"get", "node", host.k8sNode, "-o", "jsonpath={.spec.unschedulable}"}), 30000, env);
+StepResult EstatePorts::k8sNodeUnschedulable(const HostConfig& host) {
+    const ProcessResult read = runProcess(kubectl({"get", "node", host.k8sNode, "-o", "jsonpath={.spec.unschedulable}"}), 30000,
+                                          kubeEnvironment(config_));
     if (read.spawnFailed || read.timedOut || read.exitCode != 0) return StepResult::failed("kubectl get node failed: " + why(read));
-    if (read.out.find("true") != std::string::npos) {
-        return StepResult::ok("already unschedulable", Json{{"pre_existing", true}});
-    }
-    const ProcessResult result = runProcess(kubectl({"cordon", host.k8sNode}), 30000, env);
+    const bool unschedulable = read.out.find("true") != std::string::npos;
+    return StepResult::ok(unschedulable ? "already unschedulable" : "schedulable", Json{{"unschedulable", unschedulable}});
+}
+
+StepResult EstatePorts::k8sCordon(const HostConfig& host) {
+    const ProcessResult result = runProcess(kubectl({"cordon", host.k8sNode}), 30000, kubeEnvironment(config_));
     if (result.spawnFailed || result.timedOut || result.exitCode != 0) return StepResult::failed("kubectl cordon failed: " + why(result));
     return StepResult::ok("cordoned");
 }
@@ -707,29 +753,59 @@ StepResult EstatePorts::hostBootId(const HostConfig& host) {
 StepResult EstatePorts::restartUnits(const HostConfig& host, const std::vector<std::string>& units) {
     std::vector<std::string> command{"/usr/bin/systemctl", "try-restart", "--"};
     command.insert(command.end(), units.begin(), units.end());
-    const ProcessResult result = remote(host, sudo(command), config_.remoteTimeoutMs);
+    const ProcessResult result = remote(host, sudo(locked(command)), config_.remoteTimeoutMs);
     if (result.exitCode == 0) return StepResult::ok("try-restart completed");
-    if (result.timedOut || result.exitCode == 255) return StepResult::failed("the host did not complete the restart: " + why(result));
+    if (lockBusy(result)) return StepResult::pending("another run holds the host lock", Json{{"lock_busy", true}});
+    if (result.spawnFailed) return StepResult::failed("ssh could not be started: " + result.err);
+    // The ssh session ended, not necessarily the restart: the next attempt
+    // takes the host lock first, so it waits for a run still in flight.
+    if (result.timedOut || result.exitCode == 255) {
+        return StepResult::pending("no answer from the host; the restart may still run there", Json{{"in_flight", true}});
+    }
     return StepResult::failed("systemctl try-restart " + why(result));
 }
 
 StepResult EstatePorts::reboot(const HostConfig& host) {
-    const ProcessResult result = remote(host, sudo({"/usr/bin/systemctl", "reboot"}), 30000);
+    const ProcessResult result = remote(host, sudo(locked({"/usr/bin/systemctl", "reboot"})), 30000);
     if (result.exitCode == 0) return StepResult::ok("reboot requested");
+    if (lockBusy(result)) return StepResult::pending("another run holds the host lock; the reboot did not run", Json{{"lock_busy", true}});
     if (result.spawnFailed) return StepResult::failed("ssh could not be started: " + result.err);
     if (result.timedOut || result.exitCode == 255) return StepResult::pending("the connection closed, as expected while the host reboots");
     return StepResult::failed("systemctl reboot " + why(result));
 }
 
 StepResult EstatePorts::applyUpgrades(const HostConfig& host) {
-    const ProcessResult update = remote(host, sudo({"/usr/bin/apt-get", "-q", "update"}), config_.upgradeTimeoutMs);
-    if (update.exitCode != 0) return StepResult::failed("apt-get update " + why(update));
-    const ProcessResult upgrade = remote(host, sudo({"/usr/bin/env", "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=l",
-                                                     "/usr/bin/apt-get", "-q", "-y",
-                                                     "-o", "Dpkg::Options::=--force-confdef",
-                                                     "-o", "Dpkg::Options::=--force-confold", "upgrade"}),
+    // In flight elsewhere (the host lock, or apt's own lock held by another
+    // apt run) or our ssh session lost: Pending, so the next attempt waits
+    // instead of starting a second apt beside the first.
+    const auto waiting = [](const ProcessResult& result, const std::string& what) -> std::optional<StepResult> {
+        if (lockBusy(result)) return StepResult::pending(what + ": another run holds the host lock", Json{{"lock_busy", true}});
+        const std::string text = result.err + result.out;
+        if (result.exitCode == 100 && (text.find("Could not get lock") != std::string::npos
+                                       || text.find("Unable to acquire the dpkg frontend lock") != std::string::npos)) {
+            return StepResult::pending(what + ": another apt run holds the dpkg lock", Json{{"lock_busy", true}});
+        }
+        if (result.timedOut || result.exitCode == 255) {
+            return StepResult::pending(what + ": no answer from the host; it may still run there", Json{{"in_flight", true}});
+        }
+        return std::nullopt;
+    };
+    const ProcessResult update = remote(host, sudo(locked({"/usr/bin/apt-get", "-q", "update"})), config_.upgradeTimeoutMs);
+    if (update.exitCode != 0) {
+        if (update.spawnFailed) return StepResult::failed("ssh could not be started: " + update.err);
+        if (auto pending = waiting(update, "apt-get update")) return *pending;
+        return StepResult::failed("apt-get update " + why(update));
+    }
+    const ProcessResult upgrade = remote(host, sudo(locked({"/usr/bin/env", "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=l",
+                                                            "/usr/bin/apt-get", "-q", "-y",
+                                                            "-o", "Dpkg::Options::=--force-confdef",
+                                                            "-o", "Dpkg::Options::=--force-confold", "upgrade"})),
                                          config_.upgradeTimeoutMs);
-    if (upgrade.exitCode != 0) return StepResult::failed("apt-get upgrade " + why(upgrade));
+    if (upgrade.exitCode != 0) {
+        if (upgrade.spawnFailed) return StepResult::failed("ssh could not be started: " + upgrade.err);
+        if (auto pending = waiting(upgrade, "apt-get upgrade")) return *pending;
+        return StepResult::failed("apt-get upgrade " + why(upgrade));
+    }
     const ProcessResult required = remote(host, {"/usr/bin/test", "-e", "/var/run/reboot-required"}, 30000);
     if (required.exitCode != 0 && required.exitCode != 1) {
         return StepResult::failed("/var/run/reboot-required could not be checked: " + why(required));
@@ -758,6 +834,11 @@ StepResult EstatePorts::pendingRestartReport(const HostConfig& host) {
     return StepResult::ok("quiet-restart report read", Json{{"reboot_required", required.exitCode == 0},
                                                             {"deferred_units", deferred},
                                                             {"checked_units", checked}});
+}
+
+std::string EstatePorts::inventoryPresence(const std::string& hostId) {
+    if (!callbacks_.inventoryPresence) return "unavailable";
+    return callbacks_.inventoryPresence(hostId);
 }
 
 std::optional<bool> EstatePorts::hostHealthy(const HostConfig& host) {
@@ -796,6 +877,8 @@ Json EstatePorts::describePlan(const HostConfig& host, ActionType action, const 
                           + "  # only if still drained with this operation's reason (the wrapper's undrain usually resumed it)");
     }
     if (!host.k8sNode.empty()) {
+        cordon.push_back(shell(kubectl({"get", "node", host.k8sNode, "-o", "jsonpath={.spec.unschedulable}"}))
+                         + "  # already unschedulable: left as it is");
         cordon.push_back(shell(kubectl({"cordon", host.k8sNode})));
         std::vector<std::string> args{"drain", host.k8sNode, "--ignore-daemonsets", "--timeout=" + std::to_string(config_.k8sDrainTimeoutSeconds) + "s"};
         if (config_.k8sDeleteEmptyDirData) args.push_back("--delete-emptydir-data");
@@ -810,18 +893,18 @@ Json EstatePorts::describePlan(const HostConfig& host, ActionType action, const 
         case ActionType::RestartUnits: {
             std::vector<std::string> command{"/usr/bin/systemctl", "try-restart", "--"};
             command.insert(command.end(), units.begin(), units.end());
-            actionCommands.push_back(onHost(sudo(command)));
+            actionCommands.push_back(onHost(sudo(locked(command))) + "  # exit 75: the host lock is busy; wait");
             break;
         }
         case ActionType::Upgrade:
-            actionCommands.push_back(onHost(sudo({"/usr/bin/apt-get", "-q", "update"})));
-            actionCommands.push_back(onHost(sudo({"/usr/bin/env", "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=l", "/usr/bin/apt-get", "-q", "-y",
-                                                  "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold", "upgrade"})));
+            actionCommands.push_back(onHost(sudo(locked({"/usr/bin/apt-get", "-q", "update"}))));
+            actionCommands.push_back(onHost(sudo(locked({"/usr/bin/env", "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=l", "/usr/bin/apt-get", "-q", "-y",
+                                                         "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold", "upgrade"}))));
             actionCommands.push_back(onHost({"/usr/bin/test", "-e", "/var/run/reboot-required"}) + "  # reboot below only if present");
             [[fallthrough]];
         case ActionType::Reboot:
             actionCommands.push_back(onHost({"/usr/bin/cat", "/proc/sys/kernel/random/boot_id"}));
-            actionCommands.push_back(onHost(sudo({"/usr/bin/systemctl", "reboot"})));
+            actionCommands.push_back(onHost(sudo(locked({"/usr/bin/systemctl", "reboot"}))));
             break;
         case ActionType::ManualHold:
             actionCommands.push_back("none: the host stays drained until `nmc host maintenance resume`");

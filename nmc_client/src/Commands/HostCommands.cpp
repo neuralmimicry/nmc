@@ -105,11 +105,15 @@ int HostMaintenanceStatusCommand::execute(const std::map<std::string, std::strin
 
 HostMaintenanceAbortCommand::HostMaintenanceAbortCommand(std::shared_ptr<NMC::Core::CloudAPIClient> client)
     : BaseCommand("abort", "Abort maintenance: roll back a drain, or release a failed operation as it stands", std::move(client)) {
-    usage = "nmc host maintenance abort --host <id> --reason <text> [--maintenance-id <id>]";
-    examples = "nmc host maintenance abort --host qc03 --reason 'postponed: training run started'";
+    usage = "nmc host maintenance abort --host <id> --reason <text> [--maintenance-id <id>] [--confirm-cleanup]";
+    examples = "nmc host maintenance abort --host qc03 --reason 'postponed: training run started'\n"
+               "nmc host maintenance abort --host qc03 --confirm-cleanup --reason 'undrained and uncordoned by hand'";
     addFlag(CLI::Flag("H", "host", "Host id", CLI::FlagType::String, true));
     addFlag(CLI::Flag("r", "reason", "Why (8-512 characters)", CLI::FlagType::String, true));
     addFlag(CLI::Flag("m", "maintenance-id", "Only abort this operation (guards against a newer one)", CLI::FlagType::String, false));
+    addFlag(CLI::Flag("c", "confirm-cleanup",
+                      "After releasing a failed operation: confirm that what it left drained or cordoned was undone, "
+                      "which frees its maintenance slot", CLI::FlagType::Bool, false));
 }
 
 int HostMaintenanceAbortCommand::execute(const std::map<std::string, std::string>& parsedFlags,
@@ -119,6 +123,7 @@ int HostMaintenanceAbortCommand::execute(const std::map<std::string, std::string
     nlohmann::json request{{"host_id", flagValue(parsedFlags, "host")}, {"reason", flagValue(parsedFlags, "reason")}};
     const std::string maintenanceId = flagValue(parsedFlags, "maintenance-id");
     if (!maintenanceId.empty()) request["maintenance_id"] = maintenanceId;
+    if (flagSet(parsedFlags, "confirm-cleanup")) request["confirm_cleanup"] = true;
     const auto response = apiClient->abortHostMaintenance(request);
     printOutput(response, globalFlags);
     return response.success ? 0 : 1;
@@ -133,7 +138,7 @@ HostMaintenanceResumeCommand::HostMaintenanceResumeCommand(std::shared_ptr<NMC::
                "nmc host maintenance resume --host sm00 --force --reason 'owner approved stopping the Webots world for the GPU swap'";
     addFlag(CLI::Flag("H", "host", "Host id", CLI::FlagType::String, true));
     addFlag(CLI::Flag("f", "from", "After an action failure: rejoin (default) or action (run it again); after a refused drain: rollback", CLI::FlagType::String, false));
-    addFlag(CLI::Flag("F", "force", "Operator override of the host policy's refusals (wrapper exit 12); busy and failover checks still apply", CLI::FlagType::Bool, false));
+    addFlag(CLI::Flag("F", "force", "Operator override of the wrapper's last refusal (exit 12) for that one drain or undrain; busy and failover checks still apply", CLI::FlagType::Bool, false));
     addFlag(CLI::Flag("r", "reason", "Why the override is safe (8-512 characters; required with --force)", CLI::FlagType::String, false));
     addFlag(CLI::Flag("m", "maintenance-id", "Only resume this operation", CLI::FlagType::String, false));
 }

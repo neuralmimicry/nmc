@@ -7,15 +7,20 @@
 #include "../../nmc_server/src/Core/HostMaintenanceAdapters.h"
 
 #include <algorithm>
+#include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <string>
+#include <stdexcept>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -32,8 +37,15 @@ void check(bool condition, const std::string& name) {
 struct FakePorts : Ports {
     std::vector<std::string> calls;
     std::vector<StepResult> undrainScript;  // consumed first, then hostUndrainResult
+    std::vector<StepResult> restartScript;  // consumed first, then restartResult
+    std::vector<StepResult> rebootScript;   // consumed first, then the default reboot behaviour
     bool forced = false;               // any wrapper call carried --force
+    std::vector<std::string> forcedCalls;  // wrapper calls that carried --force
     bool refusedUnlessForced = false;  // hostDrained succeeds once --force is given
+    bool k8sUnschedulable = false;     // the node's spec.unschedulable
+    bool throwAfterCordon = false;     // simulate NMC dying right after kubectl cordon
+    int healthThrows = 0;              // hostHealth raises this many times
+    std::map<std::string, std::string> inventory;  // default: present
 
     StepResult slurmCordonResult = StepResult::ok("drained");
     StepResult slurmDrainedResult = StepResult::ok("no jobs");
@@ -73,9 +85,23 @@ struct FakePorts : Ports {
     StepResult slurmCordon(const HostConfig& h, const std::string&) override { return record("slurmCordon", h, slurmCordonResult); }
     StepResult slurmDrained(const HostConfig& h) override { return record("slurmDrained", h, slurmDrainedResult); }
     StepResult slurmRelease(const HostConfig& h, const std::string&) override { return record("slurmRelease", h, slurmReleaseResult); }
-    StepResult k8sCordon(const HostConfig& h) override { return record("k8sCordon", h, k8sCordonResult); }
+    StepResult k8sNodeUnschedulable(const HostConfig& h) override {
+        return record("k8sRead", h, StepResult::ok(k8sUnschedulable ? "unschedulable" : "schedulable", Json{{"unschedulable", k8sUnschedulable}}));
+    }
+    StepResult k8sCordon(const HostConfig& h) override {
+        if (k8sCordonResult.isOk()) k8sUnschedulable = true;
+        const StepResult result = record("k8sCordon", h, k8sCordonResult);
+        if (throwAfterCordon) {
+            throwAfterCordon = false;
+            throw std::runtime_error("simulated crash after kubectl cordon");
+        }
+        return result;
+    }
     StepResult k8sDrain(const HostConfig& h) override { return record("k8sDrain", h, k8sDrainResult); }
-    StepResult k8sRelease(const HostConfig& h) override { return record("k8sRelease", h, k8sReleaseResult); }
+    StepResult k8sRelease(const HostConfig& h) override {
+        if (k8sReleaseResult.isOk()) k8sUnschedulable = false;
+        return record("k8sRelease", h, k8sReleaseResult);
+    }
     StepResult aarnnExclude(const HostConfig& h) override { return record("aarnnExclude", h, aarnnExcludeResult); }
     StepResult aarnnHostOwnership(const HostConfig& h) override { return record("aarnnHostOwnership", h, ownershipResult); }
     StepResult aarnnRelease(const HostConfig& h) override { return record("aarnnRelease", h, StepResult::unsupported("no API")); }
@@ -87,15 +113,18 @@ struct FakePorts : Ports {
     }
     StepResult hostDrain(const HostConfig& h, const std::string&, bool force) override {
         forced |= force;
+        if (force) forcedCalls.push_back("hostDrain");
         return record("hostDrain", h, hostDrainResult);
     }
     StepResult hostDrained(const HostConfig& h, bool force) override {
         forced |= force;
+        if (force) forcedCalls.push_back("hostDrained");
         if (force && refusedUnlessForced) return record("hostDrained", h, StepResult::ok("drained with --force"));
         return record("hostDrained", h, hostDrainedResult);
     }
     StepResult hostUndrain(const HostConfig& h, bool force) override {
         forced |= force;
+        if (force) forcedCalls.push_back("hostUndrain");
         if (!undrainScript.empty()) {
             const StepResult next = undrainScript.front();
             undrainScript.erase(undrainScript.begin());
@@ -103,7 +132,14 @@ struct FakePorts : Ports {
         }
         return record("hostUndrain", h, hostUndrainResult);
     }
-    StepResult hostHealth(const HostConfig& h) override { return record("hostHealth", h, healthResult); }
+    StepResult hostHealth(const HostConfig& h) override {
+        if (healthThrows > 0) {
+            --healthThrows;
+            calls.push_back("hostHealth:" + h.id);
+            throw std::runtime_error("simulated failure inside a step");
+        }
+        return record("hostHealth", h, healthResult);
+    }
     StepResult hostBootId(const HostConfig& h) override {
         calls.push_back("hostBootId:" + h.id);
         if (silentBootReads > 0) {
@@ -112,9 +148,21 @@ struct FakePorts : Ports {
         }
         return StepResult::ok("read", Json{{"boot_id", bootId}});
     }
-    StepResult restartUnits(const HostConfig& h, const std::vector<std::string>&) override { return record("restartUnits", h, restartResult); }
+    StepResult restartUnits(const HostConfig& h, const std::vector<std::string>&) override {
+        if (!restartScript.empty()) {
+            const StepResult next = restartScript.front();
+            restartScript.erase(restartScript.begin());
+            return record("restartUnits", h, next);
+        }
+        return record("restartUnits", h, restartResult);
+    }
     StepResult reboot(const HostConfig& h) override {
         calls.push_back("reboot:" + h.id);
+        if (!rebootScript.empty()) {
+            const StepResult next = rebootScript.front();
+            rebootScript.erase(rebootScript.begin());
+            return next;
+        }
         if (rebootTakes) {
             bootId = nextBootId;
             silentBootReads = 2;
@@ -126,6 +174,10 @@ struct FakePorts : Ports {
     std::optional<bool> hostHealthy(const HostConfig& h) override {
         const auto it = healthy.find(h.id);
         return it == healthy.end() ? std::optional<bool>{true} : it->second;
+    }
+    std::string inventoryPresence(const std::string& hostId) override {
+        const auto it = inventory.find(hostId);
+        return it == inventory.end() ? "present" : it->second;
     }
     Json describePlan(const HostConfig& h, ActionType action, const std::vector<std::string>&) override {
         return Json{{"host", h.id}, {"action", actionName(action)}};
@@ -374,8 +426,11 @@ void testDrainRefusalEscalates() {
         check(forced.status == 202, "resume with force and a reason is accepted");
         f.runUntilSettled("qc01");
         r = f.record("qc01");
-        check(f.ports.forced && r.value("force", false) && r.value("outcome", std::string{}) == "completed",
+        check(f.ports.forced && r.value("outcome", std::string{}) == "completed",
               "with the operator's force the drain completes and the maintenance finishes");
+        check(std::count(f.ports.forcedCalls.begin(), f.ports.forcedCalls.end(), "hostUndrain") == 0
+                  && r.value("force_verb", std::string{"?"}).empty() && !r.value("force_reason", std::string{}).empty(),
+              "force applied to the refused drain only: it ended when the drain succeeded, and the undrain ran unforced");
     }
     {
         Fixture f;
@@ -523,14 +578,15 @@ void testCorruptStateHoldsEverything() {
     check(!f.restart(), "a corrupt state file is reported");
     check(f.start("qc01", "reboot", "change-0013").status == 503, "no maintenance starts on unknown state");
     check(!f.engine->powerActionBlocker("qc02").empty(), "power actions on configured hosts are held on unknown state");
-    check(f.engine->powerActionBlocker("not-configured").empty(), "unconfigured devices are unaffected");
+    check(!f.engine->powerActionBlocker("not-configured").empty(),
+          "unknown state holds every device, not only configured hosts (the policy may have failed to load too)");
     check(f.engine->list().value("state_available", true) == false, "the list view reports the state as unavailable");
 }
 
 void testPreExistingDrainIsLeftAlone() {
     Fixture f;
     f.ports.slurmCordonResult = StepResult::ok("already drained", Json{{"pre_existing", true}});
-    f.ports.k8sCordonResult = StepResult::ok("already unschedulable", Json{{"pre_existing", true}});
+    f.ports.k8sUnschedulable = true;
     f.start("qc01", "restart_units", "change-0014", Json{{"units", {"llama-cpp.service"}}});
     f.runUntilSettled("qc01");
     check(f.record("qc01").value("outcome", std::string{}) == "completed", "restart_units completes");
@@ -680,6 +736,340 @@ void testProcessRunnerBounds() {
     check(missing.exitCode != 0, "a missing binary is a failure, not a success");
     check(remoteQuote("a'b") == "'a'\\''b'", "remote arguments are single-quoted for the remote shell");
 }
+
+// --- Regression tests for the review of PR #52 ------------------------------
+
+bool strictDumps(const Json& value) {
+    try {
+        (void)value.dump();
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+std::string readFile(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+// Finding 1: a multibyte character split by truncation, or invalid UTF-8 from
+// a host, must never break persistence, the API or the event sink.
+void testUtf8NeverBreaksStateOrApi() {
+    check(truncateUtf8("a\xC3\xA9", 2) == "a" && tailUtf8("\xC3\xA9z", 2) == "z",
+          "truncation keeps whole code points at both ends");
+    check(validUtf8(sanitizeUtf8(std::string("ok\xff\xfe") + "\xC3")) && !validUtf8("\xC3"),
+          "invalid UTF-8 is replaced, and detected");
+    bool allSafe = true;
+    bool allPersisted = true;
+    for (int pad = 488; pad <= 500; ++pad) {
+        Fixture f;
+        f.start("qc01", "manual_hold", "change-utf8-" + std::to_string(pad));
+        f.tickUntilState("qc01", "maintenance");
+        f.engine->tick();
+        const std::string reason = std::string(static_cast<size_t>(pad), 'a') + "\xC3\xA9";  // ends in é
+        const auto aborted = f.engine->abort(Json{{"host_id", "qc01"}, {"reason", reason}});
+        allSafe &= aborted.status == 202 && strictDumps(f.engine->list()) && strictDumps(f.engine->status("qc01").body);
+        for (const auto& event : f.ports.events) allSafe &= strictDumps(event);
+        allPersisted &= f.restart() && f.record("qc01").value("abort_requested", false);
+    }
+    check(allSafe, "an abort reason whose last character straddles the event cut is accepted and every view stays valid UTF-8");
+    check(allPersisted, "that abort is persisted and reloads after a restart");
+
+    Fixture g;
+    g.ports.hostDrainedResult = StepResult::pending(std::string("busy \xff\xfe"), Json{{"output", std::string("raw \xC3")}});
+    g.start("qc01", "reboot", "change-utf8-evidence");
+    g.tickUntilState("qc01", "draining");
+    g.engine->tick();
+    check(validUtf8(readFile(g.statePath)) && strictDumps(g.engine->status("qc01").body) && g.restart() && g.state("qc01") == "draining",
+          "invalid UTF-8 in host evidence is persisted as valid UTF-8 and reloads");
+}
+
+// Finding 1 (cont.): a state write that fails stops the steps; nothing runs
+// ahead of what is on disk.
+void testPersistFailureStopsSteps() {
+    Fixture f;
+    f.ports.hostDrainedResult = StepResult::pending("busy");
+    f.start("qc01", "reboot", "change-persist-1");
+    f.tickUntilState("qc01", "draining");
+    ::chmod(f.dir.c_str(), 0500);
+    f.engine->tick();  // commit fails: the step's state cannot be written
+    const size_t callsWhileStuck = f.ports.calls.size();
+    for (int i = 0; i < 5; ++i) {
+        f.engine->tick();
+        f.clock.ms += 10000;
+    }
+    const bool frozen = f.ports.calls.size() == callsWhileStuck && f.engine->list().contains("state_error");
+    ::chmod(f.dir.c_str(), 0700);
+    check(frozen, "while the state cannot be written, no further external step runs and the error is reported");
+    f.ports.hostDrainedResult = StepResult::ok("drained");
+    f.runUntilSettled("qc01");
+    check(f.record("qc01").value("outcome", std::string{}) == "completed", "once the disk accepts writes again the operation continues");
+}
+
+// Finding 1 (cont.): an exception inside a step releases the host for resume.
+void testStepExceptionReleasesBusyHost() {
+    Fixture f;
+    f.ports.healthThrows = 1;
+    f.start("qc01", "reboot", "change-throw-1");
+    f.tickUntilState("qc01", "rejoining");
+    f.engine->tick();  // hostHealth throws inside the step
+    bool sawError = false;
+    for (const auto& event : f.ports.events) sawError |= event.value("type", std::string{}) == "tick_error";
+    const auto resumed = f.engine->resume(Json{{"host_id", "qc01"}});
+    check(sawError && resumed.body["data"].value("error", std::string{}) != "step_in_progress",
+          "a step that throws is reported and does not leave the host marked busy");
+    f.runUntilSettled("qc01");
+    check(f.record("qc01").value("outcome", std::string{}) == "completed", "the next tick retries the step and the operation completes");
+}
+
+// Finding 2: force needs a refusal, applies to that verb only, and ends when
+// the forced call succeeds.
+void testForceIsScopedToTheRefusal() {
+    {
+        Fixture f;
+        f.ports.hostUndrainResult = StepResult::failed("the host wrapper reports unhealthy (exit 13)");
+        f.start("qc01", "restart_units", "change-force-1", Json{{"units", {"llama-cpp.service"}}});
+        f.runUntilSettled("qc01");
+        const auto forced = f.engine->resume(Json{{"host_id", "qc01"}, {"force", true}, {"reason", "operator wants it back now"}});
+        check(f.record("qc01").value("failure_stage", std::string{}) == "release" && forced.status == 409
+                  && forced.body["data"].value("error", std::string{}) == "force_not_applicable",
+              "an undrain that failed (exit 13) is not a refusal: force is not accepted");
+        check(f.record("qc01").value("force_verb", std::string{"?"}).empty(), "the refused force request changed nothing");
+    }
+    {
+        Fixture f;
+        f.ports.undrainScript = {StepResult::refused("refused: slurm node drained by someone else")};
+        f.start("qc01", "restart_units", "change-force-2", Json{{"units", {"llama-cpp.service"}}});
+        f.runUntilSettled("qc01");
+        check(f.record("qc01").value("failure_stage", std::string{}) == "release"
+                  && f.record("qc01").value("refused_verb", std::string{}) == "undrain",
+              "an undrain refusal (exit 12) stops at release and records the refused verb");
+        check(f.engine->resume(Json{{"host_id", "qc01"}, {"force", true}, {"reason", "the other drain was ours too"}}).status == 202,
+              "force is accepted right after a refusal");
+        f.runUntilSettled("qc01");
+        check(f.record("qc01").value("outcome", std::string{}) == "completed" && f.ports.forcedCalls == std::vector<std::string>{"hostUndrain"},
+              "force reaches exactly one wrapper call: the refused undrain");
+    }
+}
+
+// Finding 3: a released operation that left the host drained keeps its slot
+// and provides no capacity until an operator confirms the cleanup.
+void testReleasedResidualHoldsKeepTheSlot() {
+    Fixture f;
+    f.config.maxConcurrentHosts = 2;
+    f.config.capacityRules = {{"llama-cpp", 2}};
+    f.restart();
+    f.ports.healthResult = StepResult::pending("not healthy");
+    f.start("qc01", "reboot", "change-slot-1");
+    f.runUntilSettled("qc01", 30000);
+    const auto released = f.engine->abort(Json{{"host_id", "qc01"}, {"reason", "operator takes over by hand"}});
+    check(released.status == 200 && !released.body["data"]["still_held"].empty(), "the failed operation is released with residual holds");
+    check(f.engine->powerActionBlocker("qc01").empty(), "a released host no longer holds power actions");
+    const auto second = f.start("qc02", "reboot", "change-slot-2");
+    check(second.status == 409 && second.body["data"].value("error", std::string{}) == "capacity_insufficient",
+          "the still-drained host provides no capacity, so another host cannot leave");
+    f.config.capacityRules = {};
+    f.config.maxConcurrentHosts = 1;
+    f.restart();
+    const auto busy = f.start("qc02", "reboot", "change-slot-3");
+    check(busy.status == 409 && busy.body["data"].value("error", std::string{}) == "maintenance_slot_busy",
+          "the residual holds keep the maintenance slot");
+    const auto again = f.start("qc01", "reboot", "change-slot-4");
+    check(again.status == 409 && again.body["data"].value("error", std::string{}) == "cleanup_unconfirmed",
+          "the released host itself cannot start again before the cleanup is confirmed");
+    check(f.engine->abort(Json{{"host_id", "qc01"}, {"reason", "undrained and resumed by hand"}, {"confirm_cleanup", true}}).status == 200,
+          "an operator confirms the cleanup");
+    check(f.start("qc02", "reboot", "change-slot-5").status == 202, "then the slot is free again");
+}
+
+// Finding 4: the BMC guard covers every device a controller powers, and a
+// host id the inventory does not know is refused.
+void testBmcGuardCoversControllerAndInventory() {
+    Fixture f;
+    f.start("qc01", "manual_hold", "change-bmc-1");
+    check(!f.engine->powerActionBlocker("qc02", {"qc01", "qc02"}).empty(),
+          "a power action on a sibling of a host under maintenance (same controller) is refused");
+    check(f.engine->powerActionBlocker("qc02", {"qc02"}).empty(), "a controller that powers only its own host is unaffected");
+    Fixture g;
+    g.ports.inventory["qc01"] = "absent";
+    const auto absent = g.start("qc01", "reboot", "change-bmc-2");
+    check(absent.status == 409 && absent.body["data"].value("error", std::string{}) == "host_not_in_inventory",
+          "a host id the device inventory does not know is refused");
+    check(g.engine->hostsMissingFromInventory() == std::vector<std::string>{"qc01"}, "configured hosts are validated against the inventory");
+    g.ports.inventory["qc01"] = "unavailable";
+    check(g.start("qc01", "reboot", "change-bmc-3").status == 503, "an unreadable inventory refuses the start");
+    g.ports.inventory["qc01"] = "no_inventory";
+    check(g.start("qc01", "reboot", "change-bmc-4").status == 202, "without any inventory (no power actions possible) it may start");
+}
+
+// Finding 5: running the action again re-verifies the drain and capacity.
+void testResumeActionRechecksDrainAndCapacity() {
+    Fixture f;
+    f.ports.rebootTakes = false;
+    f.start("qc01", "reboot", "change-again-1");
+    f.runUntilSettled("qc01", 30000);
+    check(f.record("qc01").value("failure_stage", std::string{}) == "reboot_timeout", "the reboot was not taken and failed");
+    f.ports.healthy["qc02"] = false;
+    f.ports.healthy["qc03"] = false;
+    const auto refused = f.engine->resume(Json{{"host_id", "qc01"}, {"from", "action"}});
+    check(refused.status == 409 && refused.body["data"].value("error", std::string{}) == "capacity_insufficient"
+              && f.record("qc01").value("state", std::string{}) == "failed",
+          "running the action again is refused when capacity is now insufficient");
+    f.ports.healthy.clear();
+    f.ports.rebootTakes = true;
+    const int drainedBefore = f.ports.count("hostDrained");
+    check(f.engine->resume(Json{{"host_id", "qc01"}, {"from", "action"}}).status == 202, "with capacity back, the action may run again");
+    f.runUntilSettled("qc01");
+    const auto& c = f.ports.calls;
+    size_t lastReboot = 0;
+    for (size_t i = 0; i < c.size(); ++i) {
+        if (c[i] == "reboot:qc01") lastReboot = i;
+    }
+    size_t reverify = c.size();
+    for (size_t i = 0, seen = 0; i < c.size(); ++i) {
+        if (c[i] == "hostDrained:qc01" && ++seen > static_cast<size_t>(drainedBefore)) {
+            reverify = i;
+            break;
+        }
+    }
+    check(reverify < lastReboot && f.record("qc01").value("outcome", std::string{}) == "completed",
+          "the drain is verified again before the action reruns, then the operation completes");
+}
+
+// Finding 6: a crash between kubectl cordon and the commit must not make the
+// node look cordoned by someone else.
+void testKubernetesCordonIsWriteAhead() {
+    Fixture f;
+    f.ports.throwAfterCordon = true;
+    f.start("qc01", "restart_units", "change-cordon-1", Json{{"units", {"llama-cpp.service"}}});
+    f.engine->tick();  // cordons, then "dies" before recording it
+    check(f.ports.k8sUnschedulable && f.record("qc01")["schedulers"]["kubernetes"].value("status", std::string{}) == "cordon_pending",
+          "the cordon intent was recorded before kubectl cordon ran");
+    check(f.restart(), "NMC restarts after the crash");
+    f.runUntilSettled("qc01");
+    check(f.record("qc01").value("outcome", std::string{}) == "completed" && f.ports.count("k8sRelease") == 1 && !f.ports.k8sUnschedulable,
+          "after the restart the node is treated as ours and uncordoned at the end");
+}
+
+// Finding 7: owners and state contents are checked.
+void testOwnerAndStateValidation() {
+    check(trustedOwner(0, 1000) && trustedOwner(1000, 1000) && !trustedOwner(1001, 1000),
+          "policy and state files must be owned by root or the server's user");
+    Fixture f;
+    f.start("qc01", "restart_units", "change-owner-1", Json{{"units", {"llama-cpp.service"}}});
+    Json state = Json::parse(readFile(f.statePath));
+    state["records"][0]["units"] = {"sshd.service; reboot"};
+    {
+        std::ofstream out(f.statePath, std::ios::trunc);
+        out << state.dump();
+    }
+    check(!f.restart() && !f.engine->powerActionBlocker("qc02").empty(),
+          "a state file naming an unsafe unit is refused and every host is held");
+}
+
+// Finding 8: lost state is detected, the state stays loadable, and growth is
+// bounded.
+void testLostStateIsDetected() {
+    {
+        Fixture f;
+        f.start("qc01", "manual_hold", "change-lost-1");
+        std::filesystem::remove(f.statePath);
+        check(!f.restart(), "a deleted state file is not read as an empty estate once state was written");
+        check(!f.engine->powerActionBlocker("qc01").empty() && f.start("qc02", "reboot", "change-lost-2").status == 503,
+              "while the state is lost every host is held and nothing starts");
+    }
+    {
+        Fixture f;
+        f.config.markerPath = (f.dir / "independent.marker").string();
+        f.restart();
+        f.start("qc01", "manual_hold", "change-lost-3");
+        f.config.statePath = (f.dir / "moved-state.json").string();
+        check(!f.restart(), "a changed state path is detected through the marker");
+        check(!f.engine->powerActionBlocker("qc03").empty(), "and holds every host");
+    }
+    {
+        Fixture f;
+        f.ports.hostDrainedResult = StepResult::ok("drained", Json{{"blob", std::string(15000, 'x')}});
+        for (int i = 0; i < 40; ++i) {
+            f.start("qc01", "restart_units", "change-grow-" + std::to_string(1000 + i), Json{{"units", {"llama-cpp.service"}}});
+            f.runUntilSettled("qc01");
+        }
+        const std::string content = readFile(f.statePath);
+        check(content.size() < 2 * 1024 * 1024 && content.find("\n  ") == std::string::npos && f.restart(),
+              "after many operations the compact state stays small and loads");
+    }
+}
+
+// Finding 9: the runner never signals a reaped pid, kills what it started on
+// a timeout, and lock-busy is Pending, never a second run.
+void testProcessRunnerAndHostLock() {
+    const auto started = std::chrono::steady_clock::now();
+    const ProcessResult orphan = runProcess({"/bin/sh", "-c", "sleep 4 & echo done"}, 10000);
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    check(orphan.exitCode == 0 && !orphan.timedOut && orphan.out.find("done") != std::string::npos
+              && elapsed < std::chrono::milliseconds(3500),
+          "a finished command whose child keeps the pipe open is not a timeout");
+    char pattern[] = "/tmp/nmc-host-maintenance-proc-XXXXXX";
+    const std::string dir = ::mkdtemp(pattern) ? pattern : "/tmp";
+    const std::string pidFile = dir + "/pid";
+    const ProcessResult slow = runProcess({"/bin/sh", "-c", "sleep 30 & echo $! > " + pidFile + "; wait"}, 500);
+    int pid = 0;
+    {
+        std::ifstream in(pidFile);
+        in >> pid;
+    }
+    bool gone = false;
+    for (int i = 0; i < 30 && pid > 0 && !gone; ++i) {
+        gone = ::kill(pid, 0) != 0;
+        if (!gone) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    check(slow.timedOut && gone, "a timeout kills the command's whole process group");
+    const ProcessResult bytes = runProcess({"/bin/sh", "-c", "printf 'ok\\377\\376'"}, 5000);
+    check(validUtf8(bytes.out) && bytes.out.rfind("ok", 0) == 0, "captured output is valid UTF-8");
+
+    // A stand-in for ssh: records the remote command and reports the host
+    // lock as busy (flock -E 75). Nothing leaves this machine.
+    const std::string fakeSsh = dir + "/fake-ssh";
+    const std::string argsFile = dir + "/args";
+    {
+        std::ofstream script(fakeSsh);
+        script << "#!/bin/sh\nfor a in \"$@\"; do last=$a; done\nprintf '%s\\n' \"$last\" >> " << argsFile << "\nexit 75\n";
+    }
+    ::chmod(fakeSsh.c_str(), 0700);
+    AdapterConfig adapters;
+    adapters.sshPath = fakeSsh;
+    adapters.sshIdentityFile = dir + "/id";
+    adapters.sshKnownHostsFile = dir + "/known_hosts";
+    EstatePorts estate(adapters, {});
+    const HostConfig host = makeHost("qc01", "192.0.2.10");
+    const StepResult reboot = estate.reboot(host);
+    const StepResult restart = estate.restartUnits(host, {"llama-cpp.service"});
+    const StepResult upgrade = estate.applyUpgrades(host);
+    check(reboot.outcome == StepResult::Outcome::Pending && reboot.evidence.value("lock_busy", false)
+              && restart.outcome == StepResult::Outcome::Pending && upgrade.outcome == StepResult::Outcome::Pending,
+          "reboot, unit restarts and apt report a busy host lock as Pending");
+    check(readFile(argsFile).find("/usr/bin/sudo -n /usr/bin/flock -n -E 75 /run/lock/swarmhpc-service-hook.lock /usr/bin/systemctl reboot")
+              != std::string::npos,
+          "they run under the host-wide lock the SwarmHPC wrapper shares");
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+
+    Fixture f;
+    f.ports.rebootScript = {StepResult::pending("another run holds the host lock", Json{{"lock_busy", true}})};
+    f.start("qc01", "reboot", "change-lock-1");
+    f.runUntilSettled("qc01");
+    bool deferred = false;
+    for (const auto& event : f.ports.events) deferred |= event.value("type", std::string{}) == "reboot_deferred";
+    check(f.record("qc01").value("outcome", std::string{}) == "completed" && f.ports.count("reboot") == 2 && deferred,
+          "a reboot that met a busy host lock is retried, not counted as issued");
+    Fixture g;
+    g.ports.restartScript = {StepResult::pending("no answer", Json{{"in_flight", true}}), StepResult::pending("locked", Json{{"lock_busy", true}})};
+    g.start("qc01", "restart_units", "change-lock-2", Json{{"units", {"llama-cpp.service"}}});
+    g.runUntilSettled("qc01");
+    check(g.record("qc01").value("outcome", std::string{}) == "completed" && g.ports.count("restartUnits") == 3,
+          "a unit restart still in flight is waited for, then completes");
+}
 } // namespace
 
 int main() {
@@ -703,6 +1093,17 @@ int main() {
     testAutomationIsOptIn();
     testConfigParsing();
     testProcessRunnerBounds();
+    testUtf8NeverBreaksStateOrApi();
+    testPersistFailureStopsSteps();
+    testStepExceptionReleasesBusyHost();
+    testForceIsScopedToTheRefusal();
+    testReleasedResidualHoldsKeepTheSlot();
+    testBmcGuardCoversControllerAndInventory();
+    testResumeActionRechecksDrainAndCapacity();
+    testKubernetesCordonIsWriteAhead();
+    testOwnerAndStateValidation();
+    testLostStateIsDetected();
+    testProcessRunnerAndHostLock();
     if (failures) {
         std::cout << failures << " host maintenance check(s) failed\n";
         return 1;

@@ -46,6 +46,8 @@
     "status": ["status"],
     "pending_exit_codes": [10, 11, 14],
     "refused_exit_codes": [12],
+    "flock_path": "/usr/bin/flock",
+    "lock_file": "/run/lock/swarmhpc-service-hook.lock",
     "timeout_seconds": 900
   },
   "tracey_agent_prefix": "tracey-",

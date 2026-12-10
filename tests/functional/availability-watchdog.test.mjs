@@ -287,6 +287,11 @@ test('a missing, stale or unavailable maintenance view holds instead of acting',
   }
   const s=snapshot();s.maintenance.value=null;s.maintenance.error='HTTP 404';assert.match(maintenanceEvidence(s,{device_id:'qc01'},stamp).reason,/HTTP 404/);
   assert.equal(maintenanceEvidence(snapshot(),{device_id:'qc01'},stamp),null);
+  // A controller that also powers a host under maintenance holds its other devices too.
+  const sib=snapshot();sib.maintenance.value.hosts.push({host_id:'qc09',state:'draining',under_maintenance:true});sib.maintenance.value.under_maintenance=['qc09'];
+  const inv={controllers:[{id:'bmc-shared',manages:['qc01','qc09']}]};
+  assert.equal(maintenanceEvidence(sib,{device_id:'qc01',controller_id:'bmc-shared'},stamp,inv).state,'maintenance');
+  assert.equal(maintenanceEvidence(sib,{device_id:'qc01',controller_id:'bmc-own'},stamp,{controllers:[{id:'bmc-own',manages:['qc01']}]}),null);
 });
 test('maintenance ends an outage streak and no power action is sent while it lasts',async()=>{
   let now=stamp,held=false;const c=config(),calls=[],j={records:[],append:r=>j.records.push(r)};

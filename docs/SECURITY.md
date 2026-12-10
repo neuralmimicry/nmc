@@ -210,8 +210,10 @@ refused outright for an untrusted address. Responses are capped at
   - **How commands run.** They are spawned with `posix_spawn`, never a shell. Each has an absolute path, a minimal environment, a deadline and bounded output.
   - **What a request can name.** Hosts, units, Slurm and Kubernetes node names come only from the operator's policy file, which must not be group- or world-writable. A request can name only a configured host and its listed units.
   - **SSH.** It uses `-F /dev/null`, `BatchMode`, `StrictHostKeyChecking=yes`, a pinned known_hosts file, `IdentitiesOnly` and a dedicated key read at runtime. Remote commands are absolute paths under `sudo -n`, with every argument single-quoted.
-  - **Force.** The wrapper's `--force` is passed only after an operator's `resume --force` with a recorded reason, and only for a refusal (exit 12). It never skips the wrapper's busy and failover checks.
-  - **No BMC.** Planned maintenance never issues a BMC power action, and while a host is held the server refuses them for it (`423 host_under_maintenance`).
+  - **Force.** The wrapper's `--force` is passed only after an operator's `resume --force` with a recorded reason, right after a refusal (exit 12), for the refused verb only, and only until that call succeeds. It never skips the wrapper's busy and failover checks.
+  - **Files.** The policy, the state file and its marker must be owned by root or the server's user and not be group- or world-writable. Units and Slurm reasons read back from the state are validated like a request. A lost state file (the marker remains) holds every device.
+  - **No overlapping runs.** Unit restarts, apt and the reboot run under the host-wide lock the SwarmHPC wrapper uses (`flock -n`). A busy lock or a lost SSH session waits; it never starts a second run.
+  - **No BMC.** Planned maintenance never issues a BMC power action. While a host is held, the server refuses power actions for it, and for any device its controller also manages (`423 host_under_maintenance`). Maintenance host ids must be inventory device ids.
 
 ## 3. Public Surfaces
 

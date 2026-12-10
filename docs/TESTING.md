@@ -105,6 +105,7 @@ This harness starts a real `nmc_server` process, points it at local mock HTTP de
   - drain timeout leading to rollback
   - a wrapper refusal (exit 12) escalating to the operator, then `resume --force --reason` or `resume --from rollback`; force refused where it does not apply
   - undrain exit 13 failing at once
+  - review regressions: UTF-8-safe text and state; a failed write stops steps; a throwing step frees the host; force scoped to the refused verb; residual holds keep the slot; the BMC guard across a controller's devices and inventory ids; `--from action` re-checks; the Kubernetes cordon write-ahead; file owners and state validation; lost-state marker and bounded size; process groups and the host lock
   - health failure leading to `failed`, with no undrain and no further steps
   - bounded undrain retries
   - rollback that survives a restart

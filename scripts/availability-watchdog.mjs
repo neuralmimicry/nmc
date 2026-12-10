@@ -175,21 +175,30 @@ export async function collect(c, api = nmc, probe = tcp) {
 // Only eligible ever authorizes an action. Unknown is never proof of failure,
 // but neither is it proof of recovery (see Watchdog.tick).
 // Planned maintenance view for one host: 'maintenance' while NMC holds it,
-// null when it does not, and 'unknown' when the view is missing or stale,
+// or any other device its controller powers (a chassis action reaches them
+// all); null when it does not; 'unknown' when the view is missing or stale,
 // because a host that may be rebooting on purpose is never proven down.
-export function maintenanceEvidence(s, h, now = Date.now()) {
+export function maintenanceEvidence(s, h, now = Date.now(), inv = null) {
   const m = s.maintenance;
   if (!m?.value || !fresh(m.observed_at_unix_ms, now) || !Array.isArray(m.value.hosts)) return {state: 'unknown', reason: `Planned maintenance view unavailable${m?.error ? ` (${m.error})` : ''}`};
   if (m.value.state_available === false) return {state: 'unknown', reason: 'Planned maintenance state unavailable on Continuum'};
-  const entry = m.value.hosts.find(x => x?.host_id === h.device_id);
-  if (entry?.under_maintenance === true || (Array.isArray(m.value.under_maintenance) && m.value.under_maintenance.includes(h.device_id))) return {state: 'maintenance', reason: `Under planned maintenance${entry?.maintenance_id ? ` ${entry.maintenance_id}` : ''} (${entry?.state ?? 'held'})`};
+  const held = id => {
+    const entry = m.value.hosts.find(x => x?.host_id === id);
+    return {entry, held: entry?.under_maintenance === true || (Array.isArray(m.value.under_maintenance) && m.value.under_maintenance.includes(id))};
+  };
+  const own = held(h.device_id);
+  if (own.held) return {state: 'maintenance', reason: `Under planned maintenance${own.entry?.maintenance_id ? ` ${own.entry.maintenance_id}` : ''} (${own.entry?.state ?? 'held'})`};
+  const controller = inv?.controllers?.find(x => x.id === h.controller_id);
+  for (const id of Array.isArray(controller?.manages) ? controller.manages : []) {
+    if (id !== h.device_id && held(id).held) return {state: 'maintenance', reason: `Controller ${h.controller_id} also powers ${id}, which is under planned maintenance`};
+  }
   return null;
 }
 export function hostEvidence(c, s, h, inv, now = Date.now()) {
   const observedFresh = o => o?.value && fresh(o.observed_at_unix_ms, now);
   const unknown = reason => ({state: 'unknown', reason});
   const healthy = reason => ({state: 'healthy', reason});
-  const maintenance = maintenanceEvidence(s, h, now);
+  const maintenance = maintenanceEvidence(s, h, now, inv);
   if (maintenance) return maintenance;
   const o = s.hosts?.find(x => x.id === h.device_id);
   const dev = inv.devices?.find(x => x.id === h.device_id);

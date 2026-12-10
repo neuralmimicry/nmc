@@ -107,11 +107,11 @@ in a local file, so a restart of Continuum resumes it where it stopped.
 
 | State and phase | Step | Next |
 |---|---|---|
-| `active` / `cordon_pending` | 1. Slurm drain with reason `<prefix>:nmc:<maintenance_id>`.<br>2. `kubectl cordon`.<br>3. AARNN exclusion (unsupported today: recorded as a gap event).<br>A node that someone else already drained or cordoned is marked `pre_existing` and left as it was at release. | `cordoned` |
+| `active` / `cordon_pending` | 1. Slurm drain with reason `<prefix>:nmc:<maintenance_id>`.<br>2. Read the Kubernetes node. If it is schedulable, write-ahead `cordon_pending`, then `kubectl cordon`. A restart between the two still knows the cordon is Continuum's.<br>3. AARNN exclusion (unsupported today: recorded as a gap event).<br>A node that someone else already drained or cordoned is marked `pre_existing` and left as it was at release. | `cordoned` |
 | `cordoned` / `drain_pending` | 1. Write-ahead `host_drain_invoked`.<br>2. Host wrapper `drain`.<br>3. `kubectl drain --ignore-daemonsets --timeout=600s`. PodDisruptionBudgets apply.<br>A wrapper refusal (exit 12) stops in `failed` / `drain_refused` for an operator. | `draining` |
 | `draining` / `waiting: ...` | Every tick checks:<br>1. The wrapper `drain` again. It continues from the first unit it could not drain, and re-checks AARNN ownership even for a worker already stopped.<br>2. Slurm `State` shows `DRAIN` and no job runs.<br>3. The Kubernetes drain completed.<br>4. No AARNN network has active layers on the host's workers.<br>The drain timeout (30 min) leads to rollback. Exit 12 escalates (`drain_refused`). | `drained` |
 | `drained` | Abort leads to rollback. Otherwise the action starts. | `maintenance` |
-| `maintenance` | The action. For a reboot:<br>1. Read the boot id.<br>2. Write-ahead `reboot_issued`.<br>3. `systemctl reboot`.<br>4. Wait for a new boot id.<br>If the boot id is unchanged after the grace period (3 min), the reboot is issued once more. The reboot deadline (15 min) leads to `failed`. | `rejoining` |
+| `maintenance` | The action. For a reboot:<br>1. Read the boot id.<br>2. Write-ahead `reboot_issued`.<br>3. `systemctl reboot`, under the host lock.<br>4. Wait for a new boot id.<br>If the host lock is busy, the reboot did not run: it is tried again (`reboot_deferred`), not counted. If the boot id is unchanged after the grace period (3 min), the reboot is issued once more. The reboot deadline (15 min) leads to `failed`.<br>Unit restarts and apt also run under the host lock. A busy lock, apt's own lock, or a lost SSH session is Pending until the action deadline, so a second run never starts beside one still in flight. | `rejoining` |
 | `rejoining` / `health_check` | The host answers over SSH and `systemctl is-system-running` reports `running` or `degraded`. The health deadline (15 min) leads to `failed`; nothing is undrained. | `releasing` |
 | `rejoining` / `releasing` | 1. Wrapper `undrain`. It starts the units in reverse order and waits for each to be healthy within the unit's budget. Exit 10, 11 or 14 is retried until the health deadline, then `failed` / `rejoin_health`. Exit 13 (unhealthy), 12 (refused) or an error goes straight to `failed` / `release`.<br>2. Slurm resume, only while the node is still drained with this operation's reason.<br>3. `kubectl uncordon`, unless the node was cordoned before.<br>4. AARNN rebalance (unsupported today: the worker's Join triggers it). | `active`, outcome `completed` |
 
@@ -119,13 +119,19 @@ in a local file, so a restart of Continuum resumes it where it stopped.
 
 - **One host at a time by default** (`max_concurrent_hosts`, 1 to 8). A second
   `start` gets `409 maintenance_slot_busy`. A failed operation still holds its
-  slot.
+  slot. So does a failed operation an operator released while it still left
+  something drained or cordoned: until `abort --confirm-cleanup`, that host
+  keeps its slot and counts as no capacity.
+- **A step that raises an error** is reported as a `tick_error` event. The host
+  is released for `resume`, other hosts still advance, and the next tick
+  retries from the last persisted step.
 - **Steps run in one background worker**, every `tick_seconds` (10 s) or at
   once after an API call. A step on a host runs without the engine lock.
   `resume` on a host whose step is running returns `409 step_in_progress`.
 - **Every external step is idempotent or write-ahead.**
-  - Cordon marks, `host_drain_invoked`, `reboot_issued` and `rolling_back` are
-    persisted before the call they protect.
+  - Cordon marks (including `cordon_pending` before `kubectl cordon`),
+    `host_drain_invoked`, `reboot_issued` and `rolling_back` are persisted
+    before the call they protect.
   - A restart of Continuum therefore never drains twice, never reboots twice
     and never resumes an operation it was rolling back.
 - **`request_id` is the idempotency key.** The same request returns
@@ -134,16 +140,31 @@ in a local file, so a restart of Continuum resumes it where it stopped.
 - **State file** (`NMC_HOST_MAINTENANCE_STATE_PATH`, default
   `/var/lib/nmc/host-maintenance-state.json`).
   - It is written atomically: an `O_EXCL|O_NOFOLLOW` 0600 temp file, `fsync`,
-    `rename`, then a directory `fsync`.
+    `rename`, then a directory `fsync`. It is compact JSON, and every string in
+    it is valid UTF-8: text is cut on code-point boundaries, host output is
+    sanitised, and serialisation replaces anything invalid instead of failing.
   - It is local on purpose. Postgres runs on qc01, which may itself be the host
     under maintenance.
-  - A missing file is an empty estate.
+  - Its size is bounded: per-event detail (4 KiB), evidence (16 KiB), 32
+    history entries of 16 events each, and 256 recent events. A write that
+    would exceed 16 MiB sheds history first. It never writes a file it would
+    refuse to load.
+  - **The marker.** With the first write, Continuum also writes a marker
+    (`NMC_HOST_MAINTENANCE_MARKER_PATH`, default `<state>.marker`) that names
+    the state file. While the marker exists, a missing state file, or a marker
+    that names another state path, is lost state, not an empty estate. Put the
+    marker in another directory to also catch a wiped state directory. Remove
+    it only deliberately, once no host is drained.
+  - Only a missing file with no marker is an empty estate (the first run).
   - Continuum refuses a file that is a symlink, has more than one link, is
-    group- or world-writable, exceeds 8 MiB or is not schema version 1. In that
-    state it starts nothing (`503`) and holds BMC power actions on every
-    configured host, because it cannot tell which are down on purpose.
+    group- or world-writable, is owned by anyone but root or the server's
+    user, exceeds 16 MiB, is not schema version 1, or names an unsafe unit or
+    Slurm reason. In that state it starts nothing (`503`) and holds BMC power
+    actions on **every** device, configured or not, because it cannot tell
+    which hosts are down on purpose.
 - **A write that fails stops the step.** Continuum takes no further external
-  step until the state persists again.
+  step until the state persists again, and reports `state_error` in the list
+  view.
 
 ## How each step reaches the hosts
 
@@ -195,8 +216,10 @@ maintenance integration". Continuum calls:
   qc01, or a Slurm node someone else drained. The operation stops in `failed`
   (stage `drain_refused`, or `release` for undrain) with everything held. It is
   not rolled back on its own. An operator decides with one of:
-  - `resume --force --reason '...'`: the decision is recorded, and every later
-    wrapper call carries `--force`.
+  - `resume --force --reason '...'`: the decision is recorded. `--force` goes
+    to the refused verb only (drain or undrain), and only until that call
+    succeeds; later calls run without it. Force is refused (`409
+    force_not_applicable`) unless the wrapper's last run of a verb exited 12.
   - `resume --from rollback`: undrain and release.
   - `abort`: release as it stands.
 
@@ -233,6 +256,9 @@ the task brief:
 
 ### Host prerequisites (SwarmHPC to provide)
 
+- `flock` at `/usr/bin/flock` (util-linux), and the host lock
+  `/run/lock/swarmhpc-service-hook.lock` that the SwarmHPC timer, hook and
+  wrapper share.
 - A `nmc-maint` user with Continuum's public key. Restrict it with a forced
   command or a dedicated `authorized_keys` options line (`restrict`,
   `from="<spirit>"`).
@@ -243,9 +269,12 @@ the task brief:
     `--force undrain`. These are used only after an operator's
     `resume --force`. Leave them out to make force impossible on a host.
   - `/usr/local/sbin/swarmhpc-service-hook * stale`
-  - `/usr/bin/systemctl try-restart -- *` and `/usr/bin/systemctl reboot`
-  - `/usr/bin/apt-get -q update`
-  - `/usr/bin/env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l /usr/bin/apt-get -q -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade`
+  - The actions, each under the host lock (`flock -n -E 75`; 75 means the lock
+    is busy):
+    - `/usr/bin/flock -n -E 75 /run/lock/swarmhpc-service-hook.lock /usr/bin/systemctl try-restart -- *`
+    - `/usr/bin/flock -n -E 75 /run/lock/swarmhpc-service-hook.lock /usr/bin/systemctl reboot`
+    - `/usr/bin/flock -n -E 75 /run/lock/swarmhpc-service-hook.lock /usr/bin/apt-get -q update`
+    - `/usr/bin/flock -n -E 75 /run/lock/swarmhpc-service-hook.lock /usr/bin/env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l /usr/bin/apt-get -q -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade`
   - On the Slurm controller: `/usr/bin/scontrol update NodeName=* State=DRAIN Reason=*` and `/usr/bin/scontrol update NodeName=* State=RESUME`.
 - No sudo is needed for `cat /proc/sys/kernel/random/boot_id`,
   `systemctl is-system-running`, `test -e /var/run/reboot-required` or
@@ -301,10 +330,22 @@ outage.
 action. This applies to every requester, not only the watchdog.
 
 - **The refusal.** It returns `423 host_under_maintenance` while the device id
-  has an open operation, including a `failed` one.
+  has an open operation, including a `failed` one. It also refuses when any
+  other device the same controller manages has one, because a chassis action
+  powers every device behind the BMC.
+- **Matching ids.** The guard matches maintenance host ids to inventory device
+  ids, so a host id the inventory does not know is refused: at load (the policy
+  is rejected) and at `start` (`409 host_not_in_inventory`). An inventory that
+  is configured but unreadable refuses `start` (`503
+  device_inventory_unavailable`). With no inventory configured at all, no
+  power action can run, and `start` notes that in an
+  `inventory_not_configured` event.
 - **When the hold ends.** Only when the operation completes or is aborted, or
-  when an operator releases it.
-- **When the state file is unavailable,** every configured host is held.
+  when an operator releases it. A released host with residual holds keeps its
+  slot (see above), but no longer holds power actions: an operator owns it
+  then.
+- **When the state file is unavailable,** every device is held, including
+  when the policy also failed to load.
 - **The refusal is checked before any audit intent is written.** Each
   suppression increments `watchdog_suppressed_total` and emits one
   `power_action_suppressed` event per run of suppressions.
@@ -315,7 +356,8 @@ The watchdog reads `GET /hosts/maintenance` (local API, liveness-only) on every
 collection:
 
 - **A host listed as under maintenance** is in state `maintenance`. It is never
-  eligible, and its outage streak ends.
+  eligible, and its outage streak ends. So is a host whose controller also
+  manages a device under maintenance.
 - **A missing, stale or unreadable view,** or `state_available: false,** puts
   every host in `unknown`. The watchdog holds; it never acts on missing
   evidence.
@@ -338,8 +380,9 @@ Environment of `nmc_server`:
 | Variable | Default | Meaning |
 |---|---|---|
 | `NMC_HOST_MAINTENANCE_ENABLED` | unset (off) | Only `true` allows `start` and `resume`. Reads, `abort` and the power-action hold work regardless. |
-| `NMC_HOST_MAINTENANCE_CONFIG` | unset | Path to the JSON policy. It must be a regular file of at most 1 MiB, not group- or world-writable. A rejected file disables the feature and its worker, but persisted operations keep holding their hosts. |
+| `NMC_HOST_MAINTENANCE_CONFIG` | unset | Path to the JSON policy. It must be a regular file of at most 1 MiB, owned by root or the server's user, and not group- or world-writable. Every host id must be a device id in the inventory. A rejected file disables the feature and its worker, but persisted operations keep holding their hosts. |
 | `NMC_HOST_MAINTENANCE_STATE_PATH` | `/var/lib/nmc/host-maintenance-state.json` | The persisted state. The directory must exist and be writable only by the server's user (for example `StateDirectory=nmc`). |
+| `NMC_HOST_MAINTENANCE_MARKER_PATH` | `<state path>.marker` | The lost-state marker (see State file). Put it outside the state directory to also detect a wiped directory. Policy key: `marker_path`. |
 
 The policy file is [`packaging/host-maintenance.example.json`](../packaging/host-maintenance.example.json).
 
@@ -369,6 +412,8 @@ The policy file is [`packaging/host-maintenance.example.json`](../packaging/host
 | `host_wrapper.drain`, `drained`, `undrain`, `status` | `["drain"]`, `["drain"]`, `["undrain"]`, `["status"]` | Argument lists (safe tokens only). |
 | `host_wrapper.pending_exit_codes` | `[10, 11, 14]` | Retried until the step's deadline. |
 | `host_wrapper.refused_exit_codes` | `[12]` | Operator escalation. |
+| `host_wrapper.flock_path` | `/usr/bin/flock` | Runs unit restarts, apt and the reboot under the host lock. |
+| `host_wrapper.lock_file` | `/run/lock/swarmhpc-service-hook.lock` | The lock the SwarmHPC timer, hook and wrapper share. |
 | `host_wrapper.timeout_seconds` | 900 | |
 | `tracey_agent_prefix` | `tracey-` | Agent id = prefix + host id. |
 | `capacity_rules[]` | none | `{service, min_remaining}`. |
@@ -397,8 +442,8 @@ the referenced files, never in the JSON.
 | `GET /hosts/maintenance` | observe | none | 200: `{enabled, state_available, max_concurrent_hosts, hosts[], under_maintenance[], metrics, recent_events[], automation, config_error}` |
 | `GET /hosts/maintenance/status` | observe | `?host_id=` | 200: `{state, under_maintenance, maintenance (the record), history[], host}`<br>404: not configured |
 | `POST /hosts/maintenance/start` | control | `{host_id, action, reason, request_id, units?, dry_run?}` | 202: accepted<br>200: dry run or idempotent repeat<br>400: invalid<br>404: not configured<br>409: `host_already_in_maintenance`, `maintenance_slot_busy`, `capacity_insufficient`, `capacity_check_stale` or `request_id_conflict`<br>423: disabled<br>503: state unavailable |
-| `POST /hosts/maintenance/abort` | control | `{host_id, reason, maintenance_id?}` | 202: rollback or early rejoin recorded<br>200: a failed operation was released as it stands (`still_held[]`)<br>409: not in maintenance |
-| `POST /hosts/maintenance/resume` | control | `{host_id, from?: rejoin\|action\|rollback, force?, reason?, maintenance_id?}` | 202: resumed<br>400: `force` without a reason<br>409: `nothing_to_resume`, `not_resumable`, `force_not_applicable` or `step_in_progress`<br>423: disabled |
+| `POST /hosts/maintenance/abort` | control | `{host_id, reason, maintenance_id?, confirm_cleanup?}` | 202: rollback or early rejoin recorded<br>200: a failed operation was released as it stands (`still_held[]`), or `confirm_cleanup` freed a released host's slot<br>409: `not_in_maintenance` or `nothing_to_confirm` |
+| `POST /hosts/maintenance/resume` | control | `{host_id, from?: rejoin\|action\|rollback, force?, reason?, maintenance_id?}` | 202: resumed<br>400: `force` without a reason<br>409: `nothing_to_resume`, `not_resumable`, `force_not_applicable`, `capacity_insufficient` (from action) or `step_in_progress`<br>423: disabled |
 
 What `abort` does depends on the state:
 
@@ -409,7 +454,13 @@ What `abort` does depends on the state:
 - **During a reboot that is already issued:** the reboot finishes, then the
   host rejoins. The outcome is `aborted_after_maintenance`.
 - **On a failed operation:** it releases the record without touching the host.
-  It lists what is still held so that an operator can undo it by hand.
+  It lists what is still held so that an operator can undo it by hand. Until
+  then the host keeps its maintenance slot and counts as no capacity; `abort
+  --confirm-cleanup --reason '...'` records that the holds were undone.
+
+`start` also returns `409 host_not_in_inventory`, `409 cleanup_unconfirmed`
+(the host was released with residual holds) and `503
+device_inventory_unavailable`.
 
 ## Observability
 
@@ -421,7 +472,9 @@ What `abort` does depends on the state:
     `reboot_issued`, `reboot_not_observed`, `rebooted`, `healthy`,
     `host_undrained`, `slurm_released`, `k8s_released`, `rebalance`,
     `completed`, `rollback`, `rolled_back`, `failed`, `drain_refused`,
-    `force_granted`, `abort_requested`, `released`, `resumed`,
+    `force_granted`, `force_consumed`, `abort_requested`, `released`,
+    `cleanup_confirmed`, `resumed`, `drain_reverify`, `reboot_deferred`,
+    `inventory_not_configured`,
     `action_skipped`, `power_action_suppressed`,
     `automation_refused` and `tick_error`.
   - Where they go:
@@ -467,7 +520,7 @@ including its BMC power actions.
 |---|---|---|
 | `drain_refused` | The wrapper refused to drain (exit 12): a unit without failover or with policy `never`. Part of the host may already be drained. | `resume --force --reason '...'` (the owner's call), `resume --from rollback`, or `abort` (release as is). |
 | `rollback` | The rollback could not undo something. | Fix the cause, then `resume` (retries the rollback; `--force` is allowed), or `abort` (release as is) and undo by hand. |
-| `action`, `action_timeout`, `reboot_timeout` | The action failed or overran. The host is drained. | `resume` (rejoin as is), `resume --from action` (run the action again), or `abort`. |
+| `action`, `action_timeout`, `reboot_timeout` | The action failed or overran. The host is drained. | `resume` (rejoin as is), `resume --from action` (re-checks capacity, re-verifies the drain, then runs the action again), or `abort`. |
 | `rejoin_health` | The host or its units did not become healthy. | Repair the host, then `resume`. |
 | `release` | Undrain reported unhealthy units (13), was refused (12, for example a Slurm node someone else drained), errored, or the Slurm or Kubernetes release failed. | Fix the cause, then `resume`, or `resume --force --reason '...'` after a refusal. |
 | `config` | The host is no longer in the policy. | Restore it, or `abort` and undo by hand. |
@@ -485,7 +538,23 @@ AARNN ownership) and the event trail.
   - wrapper refusal (exit 12) escalating to the operator, with no automatic
     rollback or force; then `resume --force` (needs a reason) or
     `resume --from rollback`
+  - force only right after a refusal, for that verb only, ended by the forced
+    call's success (an exit-13 failure cannot be forced)
   - undrain exit 13 failing at once
+  - text that splits a multibyte character, and invalid UTF-8 from a host,
+    never break the state, the API or events
+  - a failed state write stops further steps; a step that throws releases the
+    host and is retried
+  - a released host with residual holds keeps its slot and gives no capacity
+    until `confirm_cleanup`
+  - the BMC guard across a controller's devices, and inventory id validation
+  - `resume --from action` re-checking capacity and the drain
+  - the Kubernetes cordon write-ahead across a crash
+  - file owners, unsafe units in the state file, lost state (marker, moved
+    state path), and bounded state size
+  - the process runner: a lingering child is not a timeout, a timeout kills
+    the process group, output is valid UTF-8; the host lock (via a stand-in
+    for ssh) and its busy, Pending handling
   - host health failure leading to `failed`, with no undrain and no further steps
   - unhealthy units leading to bounded undrain, then `failed`
   - a rollback that waits for undrain and survives a restart
@@ -493,7 +562,7 @@ AARNN ownership) and the event trail.
   - capacity refusal: rules, AARNN count, AARNN status
   - power actions held during maintenance, one event, counters
   - persistence across two restarts, including mid-reboot, with no repeated step
-  - corrupt state holding every configured host
+  - corrupt state holding every device
   - nodes that someone else drained, left alone
   - abort during drain, manual hold, upgrade with reboot, a reboot not taken
   - validation, and a persist failure that touches nothing
@@ -516,7 +585,8 @@ AARNN ownership) and the event trail.
    keys, and Slurm controller sudoers. The wrapper role is not merged yet
    (`feat/quiet-service-restart`).
 3. **`--force`.** Continuum passes it only after an operator's
-   `resume --force --reason`. It overrides only the wrapper's exit 12; busy
+   `resume --force --reason`, right after a refusal, for the refused verb, and
+   only until that call succeeds. It overrides only the wrapper's exit 12; busy
    and failover checks still apply. Decide who may grant it, and whether sm00
    (Webots/simulation `never`) may ever be drained this way.
 4. **Automation.** It stays off unless enabled.

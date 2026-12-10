@@ -54,9 +54,10 @@ bool readPrivateConfig(const std::string& path, std::string& content, std::strin
         return false;
     }
     struct stat info {};
-    if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || (info.st_mode & 0022) != 0 || info.st_size > 1024 * 1024) {
+    if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || (info.st_mode & 0022) != 0 || info.st_size > 1024 * 1024
+        || !HostMaintenance::trustedOwner(info.st_uid, ::geteuid())) {
         ::close(fd);
-        error = path + " must be a regular file of at most 1 MiB that is not group- or world-writable";
+        error = path + " must be a regular file of at most 1 MiB, owned by root or the server's user, and not group- or world-writable";
         return false;
     }
     content.resize(static_cast<size_t>(info.st_size));
@@ -77,7 +78,9 @@ bool readPrivateConfig(const std::string& path, std::string& content, std::strin
 void sendEngineResponse(httplib::Response& res, int status, const nlohmann::json& body) {
     res.status = status;
     res.set_header("Cache-Control", "no-store");
-    res.set_content(body.dump(2), "application/json");
+    // Never throws on invalid UTF-8: a response must not fail after the
+    // engine has already acted.
+    res.set_content(HostMaintenance::safeDump(body, 2), "application/json");
 }
 
 } // namespace
@@ -89,6 +92,7 @@ void APIRoutes::initHostMaintenance() {
     config.enabled = lowered(trimmed(envString("NMC_HOST_MAINTENANCE_ENABLED"))) == "true";
     config.statePath = trimmed(envString("NMC_HOST_MAINTENANCE_STATE_PATH"));
     if (config.statePath.empty()) config.statePath = "/var/lib/nmc/host-maintenance-state.json";
+    config.markerPath = trimmed(envString("NMC_HOST_MAINTENANCE_MARKER_PATH"));
 
     const std::string configPath = trimmed(envString("NMC_HOST_MAINTENANCE_CONFIG"));
     if (!configPath.empty()) {
@@ -111,7 +115,8 @@ void APIRoutes::initHostMaintenance() {
         }
         if (!hostMaintenanceConfigError.empty()) {
             // An invalid policy never runs: no host is maintainable, but any
-            // persisted open operation still holds its host's power actions.
+            // persisted open operation still holds its host's power actions,
+            // and an unreadable state holds every device.
             std::cerr << "[ERROR] Host maintenance configuration rejected: " << hostMaintenanceConfigError << std::endl;
             config.enabled = false;
             config.hosts.clear();
@@ -120,6 +125,9 @@ void APIRoutes::initHostMaintenance() {
     }
 
     EstatePorts::Callbacks callbacks;
+    callbacks.inventoryPresence = [this](const std::string& hostId) -> std::string {
+        return deviceManagement ? deviceManagement->inventoryPresence(hostId) : std::string("no_inventory");
+    };
     callbacks.aarnnInventory = [this](std::string& error) { return buildAarnnInventoryPayload("", "", error); };
     callbacks.traceyAgentHealthy = [this](const std::string& agentId) -> std::optional<bool> {
         std::lock_guard<std::mutex> lock(dataMutex);
@@ -134,14 +142,40 @@ void APIRoutes::initHostMaintenance() {
         return healthy && !it->second.stale && fresh;
     };
     callbacks.emit = [this](const nlohmann::json& event) {
-        std::cout << "[host-maintenance] " << event.dump() << std::endl;
-        recordServerStateEvent("host_maintenance",
-                               event.value("host_id", std::string{}),
-                               event.value("type", std::string{"event"}),
-                               event.value("ts_ms", int64_t{0}),
-                               event);
+        // Round-trip through the replacing serialiser: the store and the log
+        // only ever see valid UTF-8, and an event can never throw here.
+        const std::string line = HostMaintenance::safeDump(event);
+        std::cout << "[host-maintenance] " << line << std::endl;
+        try {
+            const nlohmann::json clean = nlohmann::json::parse(line, nullptr, false);
+            if (clean.is_object()) {
+                recordServerStateEvent("host_maintenance",
+                                       clean.value("host_id", std::string{}),
+                                       clean.value("type", std::string{"event"}),
+                                       clean.value("ts_ms", int64_t{0}),
+                                       clean);
+            }
+        } catch (const std::exception& exception) {
+            std::cerr << "[WARN] Host maintenance event not stored: " << exception.what() << std::endl;
+        }
     };
     hostMaintenancePorts = std::make_unique<EstatePorts>(adapterConfig, std::move(callbacks));
+    if (hostMaintenanceConfigError.empty() && !config.hosts.empty()) {
+        // The BMC guard matches maintenance hosts to inventory device ids: a
+        // host id the inventory does not know would silently go unguarded.
+        Engine probe(config, *hostMaintenancePorts);
+        const std::vector<std::string> missing = probe.hostsMissingFromInventory();
+        if (!missing.empty()) {
+            std::string names;
+            for (const auto& id : missing) names += (names.empty() ? "" : ", ") + id;
+            hostMaintenanceConfigError = "host id(s) not in the device inventory: " + names
+                                         + " (maintenance hosts must use the inventory's device ids)";
+            std::cerr << "[ERROR] Host maintenance configuration rejected: " << hostMaintenanceConfigError << std::endl;
+            config.enabled = false;
+            config.hosts.clear();
+            config.automation.enabled = false;
+        }
+    }
     hostMaintenance = std::make_unique<Engine>(config, *hostMaintenancePorts);
     std::string loadError;
     if (!hostMaintenance->load(loadError)) {
@@ -150,8 +184,8 @@ void APIRoutes::initHostMaintenance() {
     }
     if (deviceManagement) {
         HostMaintenance::Engine* engine = hostMaintenance.get();
-        deviceManagement->setPowerActionGate([engine](const std::string& deviceId) {
-            return engine->powerActionBlocker(deviceId);
+        deviceManagement->setPowerActionGate([engine](const std::string& deviceId, const std::vector<std::string>& managed) {
+            return engine->powerActionBlocker(deviceId, managed);
         });
     }
     if (!hostMaintenanceConfigError.empty()) {

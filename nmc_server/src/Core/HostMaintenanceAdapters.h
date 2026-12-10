@@ -29,7 +29,11 @@ struct ProcessResult {
 };
 
 /// Run @p argv (argv[0] must be an absolute path) with a minimal environment,
-/// a hard deadline and bounded output. No shell is involved.
+/// a hard deadline and bounded output. No shell is involved. The command runs
+/// in its own process group, so a timeout kills what it started too; once the
+/// command itself has exited, a descendant holding its output open is not
+/// waited for long and never turns the result into a timeout. Captured output
+/// is valid UTF-8 (invalid bytes become U+FFFD).
 ProcessResult runProcess(const std::vector<std::string>& argv,
                          int64_t timeoutMs,
                          const std::vector<std::string>& extraEnv = {},
@@ -71,6 +75,12 @@ struct AdapterConfig {
     /// escalation, overridden only by an explicit --force. Anything else
     /// non-zero (13 unhealthy, 1 error) is a failure.
     std::vector<int> wrapperRefusedExitCodes{12};
+    /// The host-wide lock the SwarmHPC timer, hook and wrapper share. Unit
+    /// restarts, apt and the reboot take it too (flock -n), so they never run
+    /// beside a quiet restart or a drain, nor twice at once after a lost ssh
+    /// session. Busy is reported as Pending.
+    std::string flockPath{"/usr/bin/flock"};
+    std::string hostLockFile{"/run/lock/swarmhpc-service-hook.lock"};
 
     // Slurm
     std::string slurmVia{"ssh"};      ///< ssh | local
@@ -101,6 +111,8 @@ public:
         std::function<std::optional<bool>(const std::string& agentId)> traceyAgentHealthy;
         /// Structured event sink (log line and server event store).
         std::function<void(const Json& event)> emit;
+        /// DeviceManagement::inventoryPresence.
+        std::function<std::string(const std::string& hostId)> inventoryPresence;
     };
 
     EstatePorts(AdapterConfig config, Callbacks callbacks);
@@ -108,6 +120,7 @@ public:
     StepResult slurmCordon(const HostConfig& host, const std::string& reason) override;
     StepResult slurmDrained(const HostConfig& host) override;
     StepResult slurmRelease(const HostConfig& host, const std::string& reason) override;
+    StepResult k8sNodeUnschedulable(const HostConfig& host) override;
     StepResult k8sCordon(const HostConfig& host) override;
     StepResult k8sDrain(const HostConfig& host) override;
     StepResult k8sRelease(const HostConfig& host) override;
@@ -126,6 +139,7 @@ public:
     StepResult applyUpgrades(const HostConfig& host) override;
     StepResult pendingRestartReport(const HostConfig& host) override;
     std::optional<bool> hostHealthy(const HostConfig& host) override;
+    std::string inventoryPresence(const std::string& hostId) override;
     Json describePlan(const HostConfig& host, ActionType action, const std::vector<std::string>& units) override;
     void emitEvent(const Json& event) override;
 
@@ -137,6 +151,8 @@ private:
     Callbacks callbacks_;
 
     std::vector<std::string> sudo(std::vector<std::string> command) const;
+    /// @p command under the host-wide lock (flock -n -E 75).
+    std::vector<std::string> locked(const std::vector<std::string>& command) const;
     ProcessResult remote(const HostConfig& host, const std::vector<std::string>& command, int64_t timeoutMs) const;
     StepResult wrapper(const HostConfig& host, const WrapperVerb& verb, bool force = false) const;
     ProcessResult scontrol(const std::vector<std::string>& args, bool privileged) const;
