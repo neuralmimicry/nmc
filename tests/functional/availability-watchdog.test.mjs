@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {assess, allowedByHistory, Watchdog, Journal, unwrap, validateConfig, requestFor, collect, recoveryHost, traceyAgent, tcpErrorState, nmc} from '../../scripts/availability-watchdog.mjs';
+import {assess, allowedByHistory, Watchdog, Journal, unwrap, validateConfig, requestFor, collect, recoveryHost, traceyAgent, tcpErrorState, nmc, maintenanceEvidence} from '../../scripts/availability-watchdog.mjs';
 import {BootJournal} from '../../scripts/host-boot-journal.mjs';
 const stamp = Date.now();
 const observed = value => ({value, observed_at_unix_ms: stamp});
@@ -36,7 +36,7 @@ test('boot history rotation is bounded and unsafe audit files are rejected',()=>
   fs.unlinkSync(file);fs.symlinkSync(file+'.1',file);assert.throws(()=>j.append({}));
  } finally {fs.rmSync(dir,{recursive:true,force:true});}
 });
-function snapshot() { return {health:observed({status:'ok'}), inventory:observed({stale:false, generated_at_unix_ms:stamp, revision:'revision', dependency_graph_revision:'graph', devices:[{id:'qc01', addresses:['192.168.1.61'], controller_id:'qc01-bmc', services:['NFS','pod:conductor'], affected_services:['NFS','pod:conductor','octobot'], depends_on:['spirit']}], controllers:[{id:'qc01-bmc', endpoint:'192.168.1.51', mac_address:'70:e2:84:1b:a3:dc', manages:['qc01'], power_actions_enabled:true}]}), conductor:observed({ready_replicas:0,desired_replicas:1,pod_diagnostics_available:true,pod_diagnostics_truncated:false,pods:[{node:'qc01'}]}), conductor_recovery:observed({hosts:[{name:'qc01',node_lease_healthy:false,healthy:false,node_lease_renew_time:new Date(stamp-300000).toISOString(),node_lease_duration_seconds:40}]}), hosts:[{id:'qc01',node:observed({node:'qc01',ready:false,observed_at_unix_ms:stamp,lease:{available:true,healthy:false,renew_time:new Date(stamp-300000).toISOString(),duration_seconds:40}}),network:evidence('unreachable'),diagnostics:observed({observed_at_unix_ms:stamp,chassis_status:'System Power : on\nMain Power Fault : false'}),dependencies:[{id:'spirit',...evidence('healthy')}]}],services:[]}; }
+function snapshot() { return {health:observed({status:'ok'}), inventory:observed({stale:false, generated_at_unix_ms:stamp, revision:'revision', dependency_graph_revision:'graph', devices:[{id:'qc01', addresses:['192.168.1.61'], controller_id:'qc01-bmc', services:['NFS','pod:conductor'], affected_services:['NFS','pod:conductor','octobot'], depends_on:['spirit']}], controllers:[{id:'qc01-bmc', endpoint:'192.168.1.51', mac_address:'70:e2:84:1b:a3:dc', manages:['qc01'], power_actions_enabled:true}]}), conductor:observed({ready_replicas:0,desired_replicas:1,pod_diagnostics_available:true,pod_diagnostics_truncated:false,pods:[{node:'qc01'}]}), conductor_recovery:observed({hosts:[{name:'qc01',node_lease_healthy:false,healthy:false,node_lease_renew_time:new Date(stamp-300000).toISOString(),node_lease_duration_seconds:40}]}), maintenance:observed({enabled:true,state_available:true,hosts:[{host_id:'qc01',state:'active',under_maintenance:false}],under_maintenance:[]}), hosts:[{id:'qc01',node:observed({node:'qc01',ready:false,observed_at_unix_ms:stamp,lease:{available:true,healthy:false,renew_time:new Date(stamp-300000).toISOString(),duration_seconds:40}}),network:evidence('unreachable'),diagnostics:observed({observed_at_unix_ms:stamp,chassis_status:'System Power : on\nMain Power Fault : false'}),dependencies:[{id:'spirit',...evidence('healthy')}]}],services:[]}; }
 test('warm recovery requires independent, complete, fresh evidence', () => {
   assert.equal(assess(config(),snapshot(),stamp).action,'warm_restart');
   for (const mutate of [s=>s.hosts[0].network.state='reachable',s=>s.hosts[0].network.state='unknown',s=>s.hosts[0].node.value.ready=true,s=>s.hosts[0].node.value.lease.healthy=true,s=>s.hosts[0].dependencies[0].state='unknown',s=>s.inventory.value.stale=true,s=>s.inventory.value.controllers[0].endpoint='192.168.1.52',s=>s.inventory.value.devices[0].depends_on.push('swrack'),s=>s.hosts[0].diagnostics.value.chassis_status='System Power : on\nMain Power Fault : true',s=>s.hosts[0].node.value.lease.available=false,s=>s.hosts[0].node.value.lease.renew_time='bad-time']) {
@@ -268,4 +268,54 @@ test('the Tracey fleet is read as a liveness-only view over the local API, with 
   try{const fleet=await nmc(['tracey','agents']);assert.equal(fleet.agents[0].agent_id,'tracey-qc00');assert.equal(fleet.status_max_backoff_ms,120000);}
   finally{process.env.HOME=previous;server.close();fs.rmSync(home,{recursive:true,force:true});}
   assert.equal(seen.length,1);assert.equal(seen[0].url,'/tracey/agents?liveness_only=true');assert.equal(seen[0].auth,'Bearer t0k');
+});
+
+// Planned host maintenance (docs/HOST_MAINTENANCE.md). NMC drains a host,
+// reboots or upgrades it, and holds it until it rejoins; the watchdog must
+// never read that as an outage and power-cycle it over IPMI.
+const underMaintenance=s=>{s.maintenance.value.hosts=[{host_id:'qc01',state:'maintenance',under_maintenance:true,maintenance_id:'hm-qc01-1-abcd'}];s.maintenance.value.under_maintenance=['qc01'];return s;};
+test('a host under planned maintenance is never eligible, however down it looks',()=>{
+  const a=assess(config(),underMaintenance(snapshot()),stamp);
+  assert.equal(a.action,'hold');assert.equal(a.states.qc01.state,'maintenance');assert.match(a.states.qc01.reason,/hm-qc01-1-abcd/);
+  // The top-level list alone is enough, and a failed operation still holds.
+  const s=snapshot();s.maintenance.value.under_maintenance=['qc01'];assert.equal(assess(config(),s,stamp).states.qc01.state,'maintenance');
+  const f=snapshot();f.maintenance.value.hosts[0]={host_id:'qc01',state:'failed',under_maintenance:true};assert.equal(assess(config(),f,stamp).states.qc01.state,'maintenance');
+});
+test('a missing, stale or unavailable maintenance view holds instead of acting',()=>{
+  for(const mutate of [s=>{s.maintenance.value=null;s.maintenance.error='HTTP 404';},s=>s.maintenance.observed_at_unix_ms=stamp-60001,s=>s.maintenance.value={},s=>s.maintenance.value.state_available=false,s=>delete s.maintenance]){
+    const s=snapshot();mutate(s);const a=assess(config(),s,stamp);assert.equal(a.action,'hold');assert.equal(a.states.qc01.state,'unknown',a.states.qc01.reason);
+  }
+  const s=snapshot();s.maintenance.value=null;s.maintenance.error='HTTP 404';assert.match(maintenanceEvidence(s,{device_id:'qc01'},stamp).reason,/HTTP 404/);
+  assert.equal(maintenanceEvidence(snapshot(),{device_id:'qc01'},stamp),null);
+});
+test('maintenance ends an outage streak and no power action is sent while it lasts',async()=>{
+  let now=stamp,held=false;const c=config(),calls=[],j={records:[],append:r=>j.records.push(r)};
+  const collector=async()=>{const s=refresh(snapshot(),now);return held?underMaintenance(s):s;};
+  const w=new Watchdog(c,j,async args=>{calls.push(args);return {ok:true};},collector,()=>now);
+  await w.tick();now+=60000;await w.tick();assert.equal(w.hostStreaks.get('host/qc01').samples,2);
+  held=true;now+=60000;
+  for(let i=0;i<20;i++){const r=await w.tick();assert.equal(r.action,'hold');now+=60000;}
+  assert.equal(calls.length,0);assert.equal(j.records.length,0);assert.equal(w.hostStreaks.size,0);
+  // Released (completed or aborted): an outage after that is recovered as before.
+  held=false;let result;for(let i=0;i<6&&!calls.length;i++){result=await w.tick();now+=60000;}
+  assert.equal(result.action,'warm_restart');assert.equal(calls.length,1);
+});
+test('maintenance starting between the decision and the final preflight cancels the restart',async()=>{
+  let now=stamp,n=0;const c=config(),calls=[],j={records:[],append:r=>j.records.push(r)};
+  const collector=async()=>{const s=refresh(snapshot(),now);return ++n>=4?underMaintenance(s):s;};
+  const w=new Watchdog(c,j,async args=>{calls.push(args);return {ok:true};},collector,()=>now);
+  await w.tick();now+=60000;await w.tick();now+=60000;
+  const r=await w.tick();assert.equal(r.action,'hold');assert.equal(calls.length,0);assert.equal(j.records.length,0);
+});
+test('the maintenance view is read from the local API',async()=>{
+  const http=await import('node:http');
+  const seen=[];
+  const server=http.createServer((req,res)=>{seen.push(req.url);res.setHeader('content-type','application/json');res.end(JSON.stringify({success:true,message:'ok',data:{enabled:true,state_available:true,hosts:[{host_id:'qc01',state:'draining',under_maintenance:true}],under_maintenance:['qc01']}}));});
+  await new Promise(r=>server.listen(0,'127.0.0.1',r));
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),'watchdog-home-'));fs.mkdirSync(path.join(home,'.nmc'),{mode:0o700});
+  fs.writeFileSync(path.join(home,'.nmc','config.json'),JSON.stringify({default_connection:'local',connections:[{name:'local',endpoint:`http://127.0.0.1:${server.address().port}`,token:'t0k'}]}),{mode:0o600});
+  const previous=process.env.HOME;process.env.HOME=home;
+  try{const view=await nmc(['host','maintenance','list']);assert.deepEqual(view.under_maintenance,['qc01']);}
+  finally{process.env.HOME=previous;server.close();fs.rmSync(home,{recursive:true,force:true});}
+  assert.equal(seen.length,1);assert.equal(seen[0],'/hosts/maintenance?liveness_only=true');
 });

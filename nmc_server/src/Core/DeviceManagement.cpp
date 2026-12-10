@@ -2223,6 +2223,16 @@ Json DeviceManagement::performControllerAction(const Inventory& inventory,
         statusCode = 423;
         return errorBody("controller_actions_disabled", "power_actions_enabled is explicitly false for this inventory controller");
     }
+    if (powerActionGate_) {
+        // Planned maintenance owns the host until it completes or is aborted:
+        // a host it rebooted or holds down must not be power-cycled as an
+        // outage. This applies to every requester, not only the watchdog.
+        const std::string blocker = powerActionGate_(deviceId);
+        if (!blocker.empty()) {
+            statusCode = 423;
+            return errorBody("host_under_maintenance", blocker);
+        }
+    }
     const Json preflight = request.value("preflight", Json::object());
     if (!preflight.is_object()) {
         statusCode = 400;
@@ -2850,6 +2860,11 @@ void DeviceManagement::handleControllerAction(const httplib::Request& req, httpl
         std::cerr << "[ERROR] Controller action failed internally: " << exception.what() << std::endl;
         sendJson(res, 500, errorBody("controller_action_internal_error", "controller action could not be completed due to an internal error"));
     }
+}
+
+void DeviceManagement::setPowerActionGate(std::function<std::string(const std::string&)> gate) {
+    std::lock_guard<std::mutex> lock(actionMutex_);
+    powerActionGate_ = std::move(gate);
 }
 
 } // namespace NMC::Server

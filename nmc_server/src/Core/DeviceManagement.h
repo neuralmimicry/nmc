@@ -3,6 +3,7 @@
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
+#include <functional>
 #include <mutex>
 #include <string>
 
@@ -41,6 +42,14 @@ public:
     /** Reconcile an operator-configured Redfish event subscription with durable audit. */
     void handleEventSubscription(const httplib::Request& req, httplib::Response& res);
 
+    /**
+     * Install a check consulted before every controller power action. It
+     * returns a non-empty reason to refuse the action for a device id, for
+     * example while the host is under planned maintenance. An empty function
+     * removes the check.
+     */
+    void setPowerActionGate(std::function<std::string(const std::string&)> gate);
+
 private:
     struct Inventory {
         nlohmann::json document{nlohmann::json::object()};
@@ -66,6 +75,7 @@ private:
 
     std::string inventoryPath_;
     mutable std::mutex actionMutex_;
+    std::function<std::string(const std::string&)> powerActionGate_; // guarded by actionMutex_
 };
 
 } // namespace NMC::Server

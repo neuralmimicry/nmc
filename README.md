@@ -252,6 +252,7 @@ The lightweight unauthenticated liveness route is `GET /health`.
   - `continuum:observe` for read-only Continuum routes
   - `continuum:use` for mutating Continuum routes
   - `continuum:control` for `/connections*`, `/node/recruit`, and `/k8s/refiner/scale`
+  - `continuum:control` for `POST /hosts/maintenance/{start,abort,resume}`. The reads `GET /hosts/maintenance` and `/hosts/maintenance/status` need `continuum:observe`; see [docs/HOST_MAINTENANCE.md](docs/HOST_MAINTENANCE.md).
   - `tracey:observe` for Tracey read routes, `tracey:use` for heartbeat and assessment report ingest, and `tracey:control` for other Tracey mutations
   - `aarnn:observe` for `GET /aarnn/endpoints`, `/aarnn/inventory`, and
     `/aarnn/runtime/resources`; `aarnn:use` for `/aarnn/proxy/runtime`; and

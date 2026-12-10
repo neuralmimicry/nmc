@@ -1,0 +1,84 @@
+{
+  "max_concurrent_hosts": 1,
+  "tick_seconds": 10,
+  "timeouts": {
+    "drain_seconds": 1800,
+    "action_seconds": 3600,
+    "reboot_seconds": 900,
+    "reboot_grace_seconds": 180,
+    "health_seconds": 900,
+    "upgrade_seconds": 3600
+  },
+  "slurm": {
+    "enabled": true,
+    "reason_prefix": "swarmhpc-maintenance",
+    "via": "ssh",
+    "controller_address": "192.168.1.61",
+    "controller_port": 22,
+    "scontrol": "/usr/bin/scontrol"
+  },
+  "kubernetes": {
+    "enabled": true,
+    "kubectl": "/usr/local/bin/kubectl",
+    "kubeconfig": "/etc/nmc/kubeconfig",
+    "drain_timeout_seconds": 600,
+    "delete_emptydir_data": false
+  },
+  "aarnn": {
+    "enabled": true,
+    "min_workers_remaining": 1,
+    "require_status": true
+  },
+  "ssh": {
+    "path": "/usr/bin/ssh",
+    "user": "nmc-maint",
+    "identity_file": "/etc/nmc/host-maintenance/id_ed25519",
+    "known_hosts_file": "/etc/nmc/host-maintenance/known_hosts",
+    "connect_timeout_seconds": 10,
+    "use_sudo": true
+  },
+  "host_wrapper": {
+    "path": "/usr/local/sbin/swarmhpc-host-maintenance",
+    "service_hook_path": "/usr/local/sbin/swarmhpc-service-hook",
+    "drain": ["drain"],
+    "drained": ["drain"],
+    "undrain": ["undrain"],
+    "status": ["status"],
+    "pending_exit_codes": [10, 11, 14],
+    "refused_exit_codes": [12],
+    "timeout_seconds": 900
+  },
+  "tracey_agent_prefix": "tracey-",
+  "capacity_rules": [
+    {"service": "llama-cpp", "min_remaining": 2},
+    {"service": "slurmd", "min_remaining": 2}
+  ],
+  "hosts": [
+    {
+      "id": "qc00",
+      "address": "192.168.1.60",
+      "slurm_node": "qc00",
+      "aarnn_node_ids": ["native-qc00"],
+      "services": ["slurmd", "llama-cpp", "aarnn-node"],
+      "units": ["slurmd.service", "llama-cpp.service", "aarnn-node.service", "tracey.service"],
+      "allowed_actions": ["restart_units", "reboot", "upgrade", "manual_hold"]
+    },
+    {
+      "id": "qc02",
+      "address": "192.168.1.62",
+      "slurm_node": "qc02",
+      "aarnn_node_ids": ["native-qc02"],
+      "services": ["slurmd", "llama-cpp", "aarnn-node"],
+      "units": ["slurmd.service", "llama-cpp.service", "aarnn-node.service", "tracey.service"],
+      "allowed_actions": ["restart_units", "reboot", "upgrade", "manual_hold"]
+    }
+  ],
+  "automation": {
+    "enabled": false,
+    "interval_seconds": 3600,
+    "hosts": [],
+    "window_utc": {"start_hour": 2, "end_hour": 5},
+    "allow_reboot": true,
+    "allow_unit_restart": true
+  }
+}

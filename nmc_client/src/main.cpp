@@ -20,6 +20,7 @@
 #include "Commands/RefinerCommands.h"
 #include "Commands/NodeCommands.h"
 #include "Commands/DeviceCommands.h"
+#include "Commands/HostCommands.h"
 #include "Commands/OpenStackCommands.h"
 #include "Core/VersionCheck.h"
 #include <iostream>
@@ -210,6 +211,16 @@ int main(int argc, char* argv[]) {
     deviceCmd->addSubcommand(std::make_shared<NMC::Commands::DeviceActionCommand>(apiClient));
     deviceCmd->addSubcommand(std::make_shared<NMC::Commands::DeviceEventSubscribeCommand>(apiClient));
     parser.registerCommand(deviceCmd);
+
+    auto hostCmd = std::make_shared<NMC::Commands::HostCommand>(apiClient);
+    auto hostMaintenanceCmd = std::make_shared<NMC::Commands::HostMaintenanceCommand>(apiClient);
+    hostMaintenanceCmd->addSubcommand(std::make_shared<NMC::Commands::HostMaintenanceStartCommand>(apiClient));
+    hostMaintenanceCmd->addSubcommand(std::make_shared<NMC::Commands::HostMaintenanceStatusCommand>(apiClient));
+    hostMaintenanceCmd->addSubcommand(std::make_shared<NMC::Commands::HostMaintenanceAbortCommand>(apiClient));
+    hostMaintenanceCmd->addSubcommand(std::make_shared<NMC::Commands::HostMaintenanceResumeCommand>(apiClient));
+    hostMaintenanceCmd->addSubcommand(std::make_shared<NMC::Commands::HostMaintenanceListCommand>(apiClient));
+    hostCmd->addSubcommand(hostMaintenanceCmd);
+    parser.registerCommand(hostCmd);
 
     auto refinerCmd = std::make_shared<NMC::Commands::RefinerCommand>(apiClient);
     refinerCmd->addSubcommand(std::make_shared<NMC::Commands::RefinerDeployCommand>(apiClient));
