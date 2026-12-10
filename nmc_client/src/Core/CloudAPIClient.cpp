@@ -873,6 +873,33 @@ namespace NMC::Core {
         return processHttpResponse(res, "Controller action submitted.");
     }
 
+    Models::CloudResponse CloudAPIClient::listHostMaintenance() {
+        auto res = cli->Get("/hosts/maintenance");
+        return processHttpResponse(res, "Host maintenance overview retrieved.");
+    }
+
+    Models::CloudResponse CloudAPIClient::getHostMaintenanceStatus(const std::string& hostId) {
+        std::string path = "/hosts/maintenance/status";
+        appendQueryString(path, "host_id", hostId);
+        auto res = cli->Get(path);
+        return processHttpResponse(res, "Host maintenance status retrieved.");
+    }
+
+    Models::CloudResponse CloudAPIClient::startHostMaintenance(const nlohmann::json& request) {
+        auto res = cli->Post("/hosts/maintenance/start", request.dump(), "application/json");
+        return processHttpResponse(res, "Host maintenance request submitted.");
+    }
+
+    Models::CloudResponse CloudAPIClient::abortHostMaintenance(const nlohmann::json& request) {
+        auto res = cli->Post("/hosts/maintenance/abort", request.dump(), "application/json");
+        return processHttpResponse(res, "Host maintenance abort submitted.");
+    }
+
+    Models::CloudResponse CloudAPIClient::resumeHostMaintenance(const nlohmann::json& request) {
+        auto res = cli->Post("/hosts/maintenance/resume", request.dump(), "application/json");
+        return processHttpResponse(res, "Host maintenance resume submitted.");
+    }
+
     Models::CloudResponse CloudAPIClient::resumeK8sCluster(const std::string& id) {
         auto res = cli->Post("/k8s/resume/" + id, "", "application/json"); // Empty body for POST
         return processHttpResponse(res, "K8s cluster '" + id + "' resumed.");

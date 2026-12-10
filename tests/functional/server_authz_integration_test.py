@@ -1341,6 +1341,7 @@ class NmcServerProcess:
                 "NMC_BMC_EVENT_DESTINATION_BASE": "https://continuum-events.example.test/events",
                 "NMC_TEST_BMC_EVENTS": "isolated-test-event-token-01234567890123456789",
                 "NMC_DEVICE_ACTION_AUDIT_PATH": str(self._home_dir / ".nmc" / "device-actions.jsonl"),
+                "NMC_HOST_MAINTENANCE_STATE_PATH": str(self._home_dir / ".nmc" / "host-maintenance-state.json"),
                 "AUTHZ_DHCP_TOKEN": "authz-dhcp-token",
                 "AUTHZ_BMC_USERNAME": "test-bmc-user",
                 "AUTHZ_BMC_PASSWORD": "test-bmc-password",
@@ -1348,6 +1349,8 @@ class NmcServerProcess:
             }
         )
         env.pop("NMC_PROVIDER_DEPENDENCY_POLICY_PATH", None)
+        env.pop("NMC_HOST_MAINTENANCE_ENABLED", None)
+        env.pop("NMC_HOST_MAINTENANCE_CONFIG", None)
         env.pop("NMC_PROVIDER_HEALTH_TIMEOUT_SECONDS", None)
         env.pop("NMC_GITHUB_ACTIONS_TOKEN", None)
         env.update(self._provider_environment)
@@ -2006,6 +2009,34 @@ def test_controller_action_rejects_malformed_body_shapes(server: NmcServerProces
             (payload.get("error") or {}).get("code") in {"controller_action_invalid", "controller_id_invalid"},
             "malformed controller action bodies must return a structured client error",
         )
+
+
+def test_host_maintenance_routes_require_control(server: NmcServerProcess) -> None:
+    """Planned host maintenance drains and can reboot hosts: reads are observe, actions control."""
+    status, _ = request_json(server.base_url, "GET", "/hosts/maintenance")
+    assert_status(status, 401, "host maintenance overview rejects unauthenticated requests")
+    status, payload = request_json(server.base_url, "GET", "/hosts/maintenance", token="continuum-observe-token")
+    assert_status(status, 200, "host maintenance overview needs only observe")
+    view = payload.get("data", {})
+    assert_true(view.get("enabled") is False, "host maintenance is off unless NMC_HOST_MAINTENANCE_ENABLED=true")
+    assert_true(view.get("state_available") is True, "a missing state file is an empty estate")
+    assert_true(view.get("hosts") == [] and view.get("under_maintenance") == [],
+                "no host is maintainable or held without a configuration")
+    request = {"host_id": "authz-device", "action": "reboot", "reason": "authorisation test only",
+               "request_id": "authz-hm-0001"}
+    for path in ("/hosts/maintenance/start", "/hosts/maintenance/abort", "/hosts/maintenance/resume"):
+        status, _ = request_json(server.base_url, "POST", path, token="continuum-observe-token", payload=request)
+        assert_status(status, 403, f"{path} requires continuum:control")
+    status, payload = request_json(server.base_url, "POST", "/hosts/maintenance/start",
+                                   token="continuum-control-token", payload=request)
+    assert_status(status, 404, "an unconfigured host is never put into maintenance")
+    assert_true(payload.get("data", {}).get("error") == "host_not_configured", f"unexpected refusal: {payload}")
+    status, payload = request_json(server.base_url, "POST", "/hosts/maintenance/resume",
+                                   token="continuum-control-token", payload={"host_id": "authz-device"})
+    assert_status(status, 423, "resume is refused while host maintenance is disabled")
+    status, _ = request_json(server.base_url, "GET", "/hosts/maintenance/status?host_id=authz-device",
+                             token="continuum-observe-token")
+    assert_status(status, 404, "status of an unconfigured host")
 
 
 def test_continuum_route_authorisation(server: NmcServerProcess, backend: MockBackend) -> None:
@@ -5737,6 +5768,7 @@ fi
         test_central_auth_parallel_requests_share_one_validation(server, backend)
         test_central_auth_outage_returns_503_and_invalid_token_stays_401(server, backend)
         test_continuum_route_authorisation(server, backend)
+        test_host_maintenance_routes_require_control(server)
         test_k8s_workload_logs_require_control_and_enforce_bounds(server)
         test_k8s_workload_logs_can_select_a_bounded_init_container(backend)
         test_k8s_deployment_events_use_observe_scope_and_enforce_bounds(backend.base_url)

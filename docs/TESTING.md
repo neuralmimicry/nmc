@@ -97,6 +97,28 @@ This harness starts a real `nmc_server` process, points it at local mock HTTP de
 ### 2.3.2 Central-auth cache tests
 
 - `tests/unit/bounded_lru_cache_test.cpp` (CMake target `nmc_bounded_lru_cache_test`) checks LRU eviction and that a flood of refused tokens cannot evict an accepted session.
+
+### 2.3.3 Planned host maintenance tests
+
+- `tests/unit/host_maintenance_test.cpp` (CMake target `nmc_host_maintenance_test`) drives the maintenance state machine with fake scheduler, host and AARNN ports and a simulated clock. It never reaches a host. It covers:
+  - the reboot happy path and the order of cordon, drain, reboot, health, undrain and release
+  - drain timeout leading to rollback
+  - a wrapper refusal (exit 12) escalating to the operator, then `resume --force --reason` or `resume --from rollback`; force refused where it does not apply
+  - undrain exit 13 failing at once
+  - review regressions: UTF-8-safe text and state; a failed write stops steps; a throwing step frees the host; force scoped to the refused verb; residual holds keep the slot; the BMC guard across a controller's devices and inventory ids; `--from action` re-checks; the Kubernetes cordon write-ahead; file owners and state validation; lost-state marker and bounded size; process groups and the host lock
+  - health failure leading to `failed`, with no undrain and no further steps
+  - bounded undrain retries
+  - rollback that survives a restart
+  - one host at a time
+  - capacity refusal
+  - BMC power actions held during maintenance
+  - persistence across restarts with no repeated drain or reboot
+  - corrupt state holding every host
+  - pre-existing drains left alone
+  - automation off by default
+  - parsing of `packaging/host-maintenance.example.json`
+- `tests/functional/availability-watchdog.test.mjs` checks that the watchdog never treats a host under planned maintenance as an outage, and holds when the maintenance view is missing.
+- `test_host_maintenance_routes_require_control` in `server_authz_integration_test.py` checks the observe and control gates of `/hosts/maintenance*`.
 - `test_static_admin_token_never_waits_on_central_auth` in `server_authz_integration_test.py` makes Customers slow and asserts that static-token requests trigger no central-auth lookup.
 
 ### 2.4 Continuum dashboard browser safety tests

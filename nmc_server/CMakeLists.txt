@@ -209,6 +209,9 @@ set(NMC_SERVER_SOURCES
         src/Core/APIRoutes_Tracey.cpp
         src/Core/APIRoutes_TraceyAdaptiveAssessment.cpp
         src/Core/APIRoutes_TraceyRuntime.cpp
+        src/Core/APIRoutes_HostMaintenance.cpp
+        src/Core/HostMaintenance.cpp
+        src/Core/HostMaintenanceAdapters.cpp
         src/Core/HttpServerTuning.cpp
         src/Core/K8sHandlers.cpp
         src/Core/K8sHandlers_Recovery.cpp
@@ -299,9 +302,18 @@ if (NMC_SERVER_BUILD_TESTS)
     )
     target_link_libraries(nmc_tracey_discovery_auth_test PRIVATE nlohmann_json::nlohmann_json nmc_blake3 Threads::Threads)
     add_executable(nmc_bounded_lru_cache_test ${CMAKE_SOURCE_DIR}/../tests/unit/bounded_lru_cache_test.cpp)
+    add_executable(nmc_host_maintenance_test
+            ${CMAKE_SOURCE_DIR}/../tests/unit/host_maintenance_test.cpp
+            src/Core/HostMaintenance.cpp
+            src/Core/HostMaintenanceAdapters.cpp
+    )
+    target_link_libraries(nmc_host_maintenance_test PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
+    target_compile_definitions(nmc_host_maintenance_test PRIVATE
+            NMC_HOST_MAINTENANCE_EXAMPLE="${CMAKE_SOURCE_DIR}/../packaging/host-maintenance.example.json")
     if (CMAKE_CXX_COMPILER_ID MATCHES "(GNU|Clang)")
         target_compile_options(nmc_tracey_discovery_auth_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
         target_compile_options(nmc_bounded_lru_cache_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        target_compile_options(nmc_host_maintenance_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
 endif()
 
