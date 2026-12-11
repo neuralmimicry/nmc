@@ -145,6 +145,9 @@ run "$SERVER_BUILD_DIR/nmc_bounded_lru_cache_test"
 log "verifying the planned host maintenance state machine (unit, fakes only)"
 run "$SERVER_BUILD_DIR/nmc_host_maintenance_test"
 
+log "verifying every API route has an explicit access rule (unit)"
+run "$SERVER_BUILD_DIR/nmc_route_access_test"
+
 log "running functional server authorisation integration test"
 run env NMC_SERVER_BIN="$SERVER_BIN" python3 tests/functional/server_authz_integration_test.py
 

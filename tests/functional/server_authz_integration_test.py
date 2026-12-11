@@ -2039,6 +2039,70 @@ def test_host_maintenance_routes_require_control(server: NmcServerProcess) -> No
     assert_status(status, 404, "status of an unconfigured host")
 
 
+def test_continuum_writes_need_control(server: NmcServerProcess) -> None:
+    """G5: writes that used to fall through to continuum:use now need control."""
+    use_token = "continuum-service-account-token"  # continuum:use, not control
+    raised = (
+        ("POST", "/vm/create", {"name": "authz-vm"}),
+        ("DELETE", "/vm/delete/authz-vm", None),
+        ("POST", "/vm/restart/authz-vm", {}),
+        ("POST", "/k8s/create", {"name": "authz-cluster"}),
+        ("DELETE", "/k8s/delete/authz-cluster", None),
+        ("POST", "/k8s/suspend/authz-cluster", {}),
+        ("POST", "/bucket/create", {"name": "authz-bucket"}),
+        ("DELETE", "/bucket/delete/authz-bucket", None),
+        ("POST", "/bucket/reset-key/authz-bucket", {}),
+        ("POST", "/ssh/create", {"name": "authz-key", "publicKey": "ssh-ed25519 AAAA authz"}),
+        ("DELETE", "/ssh/delete/authz-key", None),
+        ("POST", "/model/upload", {"filePath": "m", "sku": "s", "registryName": "r", "tag": "t"}),
+        ("POST", "/openshift/clusters/request", {}),
+        ("POST", "/openstack/clusters/request", {}),
+        ("POST", "/proxmox/clusters/request", {}),
+    )
+    for method, path, payload in raised:
+        status, _ = request_json(server.base_url, method, path, token=use_token, payload=payload)
+        assert_status(status, 403, f"{method} {path} needs continuum:control, continuum:use is refused")
+
+    status, _ = request_json(server.base_url, "GET", "/k8s/get-config/authz-cluster", token="continuum-observe-token")
+    assert_status(status, 403, "a cluster kubeconfig needs continuum:control")
+
+    status, payload = request_json(
+        server.base_url, "POST", "/model/upload", token="continuum-control-token",
+        payload={"filePath": "m", "sku": "s", "registryName": "r", "tag": "t"},
+    )
+    assert_status(status, 200, "continuum:control may upload a model")
+    assert_true(payload.get("success") is True, f"model upload with control should succeed: {payload}")
+
+    status, _ = request_json(server.base_url, "HEAD", "/server/version", token="continuum-observe-token")
+    assert_status(status, 200, "HEAD needs what GET needs (observe)")
+    status, _ = request_json(server.base_url, "HEAD", "/k8s/list", token="continuum-observe-token")
+    assert_true(status != 403, f"HEAD on an observe route must not be refused for scope, got {status}")
+
+
+def test_tightened_routes_warn_phase(backend: MockBackend) -> None:
+    """G5 rollout: NMC_AUTHZ_TIGHTENED_ROUTES=warn lets a caller with a raised route's
+    old level through and logs it; nothing else is loosened."""
+    warn_server = NmcServerProcess(backend.base_url, provider_environment={"NMC_AUTHZ_TIGHTENED_ROUTES": "warn"})
+    try:
+        warn_server.start()
+        upload = {"filePath": "m", "sku": "s", "registryName": "r", "tag": "t"}
+        status, _ = request_json(warn_server.base_url, "POST", "/model/upload",
+                                 token="continuum-service-account-token", payload=upload)
+        assert_status(status, 200, "warn phase lets continuum:use reach a route raised from use")
+        status, _ = request_json(warn_server.base_url, "POST", "/model/upload",
+                                 token="continuum-observe-token", payload=upload)
+        assert_status(status, 403, "warn phase never lets in a caller below the old level")
+        status, _ = request_json(warn_server.base_url, "GET", "/connections",
+                                 token="continuum-service-account-token")
+        assert_status(status, 403, "warn phase leaves routes that were control before G5 alone")
+        log_text = warn_server.log_path.read_text(encoding="utf-8", errors="replace")
+        assert_true("POST /model/upload now needs continuum:control" in log_text
+                    and "NMC_AUTHZ_TIGHTENED_ROUTES=warn" in log_text,
+                    "warn phase must log each caller it lets through")
+    finally:
+        warn_server.stop()
+
+
 def test_continuum_route_authorisation(server: NmcServerProcess, backend: MockBackend) -> None:
     status, payload = request_json(server.base_url, "GET", "/server/version", token="continuum-observe-token")
     assert_status(status, 200, "continuum observe route")
@@ -5754,6 +5818,7 @@ fi
         "NMC_PROVIDER_HEALTH_TIMEOUT_SECONDS": "2",
     }
     test_provider_mutations_require_dependency_policy(backend, provider_environment)
+    test_tightened_routes_warn_phase(backend)
     server = NmcServerProcess(backend.base_url, provider_environment=provider_environment)
     redfish_tmp_dir = tempfile.TemporaryDirectory(prefix="nmc-redfish-mock-")
     redfish = RedfishBmcMock(pathlib.Path(redfish_tmp_dir.name))
@@ -5769,6 +5834,7 @@ fi
         test_central_auth_outage_returns_503_and_invalid_token_stays_401(server, backend)
         test_continuum_route_authorisation(server, backend)
         test_host_maintenance_routes_require_control(server)
+        test_continuum_writes_need_control(server)
         test_k8s_workload_logs_require_control_and_enforce_bounds(server)
         test_k8s_workload_logs_can_select_a_bounded_init_container(backend)
         test_k8s_deployment_events_use_observe_scope_and_enforce_bounds(backend.base_url)

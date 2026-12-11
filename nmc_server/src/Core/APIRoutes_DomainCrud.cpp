@@ -216,82 +216,11 @@ namespace NMC::Server {
             k8sHandlers->handleSuspendK8sCluster(req, res);
         });
 
-        registerReleaseOperateRoutes(svr, guard);
-
-        // --- AARNN Routes ---
-        svr.Get("/aarnn/endpoints", [this, guard](const httplib::Request& req, httplib::Response& res) {
-            if (!guard(req, res)) return;
-            handleAarnnEndpoints(req, res);
-        });
-        svr.Get("/aarnn/inventory", [this, guard](const httplib::Request& req, httplib::Response& res) {
-            if (!guard(req, res)) return;
-            handleAarnnInventory(req, res);
-        });
-        svr.Post(R"(^/aarnn/proxy/([^/]+)$)", [this, guard](const httplib::Request& req, httplib::Response& res) {
-            if (!guard(req, res)) return;
-            const std::string plane = req.matches.size() > 1 ? req.matches[1].str() : "";
-            handleAarnnProxy(req, res, plane);
-        });
-
-        // --- Gail Trading Bridge Routes ---
-        // These proxy Gail's /v1/trading/* endpoints so the NMC dashboard and CLI
-        // can observe and control the trading bridge without direct Gail connectivity.
-        svr.Get("/gail/trading/overview", [this, guard](const httplib::Request& req, httplib::Response& res) {
-            if (!guard(req, res)) return;
-            handleGailTradingOverview(req, res);
-        });
-        svr.Get("/gail/trading/status", [this, guard](const httplib::Request& req, httplib::Response& res) {
-            if (!guard(req, res)) return;
-            handleGailTradingStatus(req, res);
-        });
-        svr.Get("/gail/trading/portfolio", [this, guard](const httplib::Request& req, httplib::Response& res) {
-            if (!guard(req, res)) return;
-            handleGailTradingPortfolio(req, res);
-        });
-        svr.Get("/gail/trading/positions", [this, guard](const httplib::Request& req, httplib::Response& res) {
-            if (!guard(req, res)) return;
-            handleGailTradingPositions(req, res);
-        });
-        svr.Get("/gail/trading/history", [this, guard](const httplib::Request& req, httplib::Response& res) {
-            if (!guard(req, res)) return;
-            handleGailTradingHistory(req, res);
-        });
-        svr.Get("/gail/trading/logs", [this, guard](const httplib::Request& req, httplib::Response& res) {
-            if (!guard(req, res)) return;
-            handleGailTradingLogs(req, res);
-        });
-        svr.Get("/gail/trading/exchanges", [this, guard](const httplib::Request& req, httplib::Response& res) {
-            if (!guard(req, res)) return;
-            handleGailTradingExchanges(req, res);
-        });
-        svr.Get("/gail/trading/currencies", [this, guard](const httplib::Request& req, httplib::Response& res) {
-            if (!guard(req, res)) return;
-            handleGailTradingCurrencies(req, res);
-        });
-        svr.Get("/gail/trading/config", [this, guard](const httplib::Request& req, httplib::Response& res) {
-            if (!guard(req, res)) return;
-            handleGailTradingGetConfig(req, res);
-        });
-        svr.Post("/gail/trading/config", [this, guard](const httplib::Request& req, httplib::Response& res) {
-            if (!guard(req, res)) return;
-            handleGailTradingSetConfig(req, res);
-        });
-        svr.Post("/gail/trading/pause", [this, guard](const httplib::Request& req, httplib::Response& res) {
-            if (!guard(req, res)) return;
-            handleGailTradingPause(req, res);
-        });
-        svr.Post("/gail/trading/resume", [this, guard](const httplib::Request& req, httplib::Response& res) {
-            if (!guard(req, res)) return;
-            handleGailTradingResume(req, res);
-        });
-        svr.Post("/gail/trading/override", [this, guard](const httplib::Request& req, httplib::Response& res) {
-            if (!guard(req, res)) return;
-            handleGailTradingOverride(req, res);
-        });
-        svr.Post("/gail/trading/evaluate", [this, guard](const httplib::Request& req, httplib::Response& res) {
-            if (!guard(req, res)) return;
-            handleGailTradingEvaluate(req, res);
-        });
+        // Release/operate, AARNN and Gail routes are registered once, by
+        // registerReleaseOperateRoutes and registerDomainProxyRoutes in
+        // APIRoutes.cpp. They used to be registered here as well; httplib
+        // keeps the first match, so the copies were dead but made the route
+        // table harder to audit (G5).
 
         // --- VCluster Routes ---
         // Path identifiers are interpolated into Kubernetes REST paths (and
