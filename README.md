@@ -248,10 +248,11 @@ The lightweight unauthenticated liveness route is `GET /health`.
 - Token mode accepts `Authorization: Bearer <token>` and `X-NMC-Token`.
 - In token mode, `nmc_server` can resolve the shared Customers session payload from `service_access` and apply route-level authorisation for `continuum`, `tracey`, and `aarnn`.
 - Customers-issued service-account bearer tokens are supported for backend-to-backend calls. Those principals keep only their explicit groups and do not inherit any human fallback grants.
+- Every route has an explicit rule in `nmc_server/src/Core/RouteAccess.cpp`, and `nmc_route_access_test` fails when a registered route has none. A route without a rule needs `continuum:observe` for GET/HEAD and `continuum:control` for any other method. HEAD needs what GET needs.
 - Current server-side service gates are:
   - `continuum:observe` for read-only Continuum routes
-  - `continuum:use` for mutating Continuum routes
-  - `continuum:control` for `/connections*`, `/node/recruit`, and `/k8s/refiner/scale`
+  - `continuum:control` for every mutating Continuum route. This covers `/connections*`, `/node/recruit` and `/k8s/refiner/scale`, and since G5 also VM, Kubernetes cluster, bucket and SSH-key create/delete/lifecycle, `/model/upload`, the OpenShift/OpenStack/Proxmox cluster requests and `GET /k8s/get-config/` (a kubeconfig). Before G5 these needed only `continuum:use`.
+  - `NMC_AUTHZ_TIGHTENED_ROUTES=warn` is the G5 rollout phase. A caller holding only a raised route's old level is let through, and the server logs a `[WARN] authz:` line naming the user and route. The default, `enforce`, refuses them with 403.
   - `continuum:control` for `POST /hosts/maintenance/{start,abort,resume}`. The reads `GET /hosts/maintenance` and `/hosts/maintenance/status` need `continuum:observe`; see [docs/HOST_MAINTENANCE.md](docs/HOST_MAINTENANCE.md).
   - `tracey:observe` for Tracey read routes, `tracey:use` for heartbeat and assessment report ingest, and `tracey:control` for other Tracey mutations
   - `aarnn:observe` for `GET /aarnn/endpoints`, `/aarnn/inventory`, and

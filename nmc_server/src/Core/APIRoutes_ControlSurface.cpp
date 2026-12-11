@@ -2,6 +2,7 @@
 // Request logging, auth/session flows, access policy checks, and server metadata handlers.
 
 #include "APIRoutes.h"
+#include "RouteAccess.h"
 #include "Utils.h"
 #include "VersionCheck.h"
 
@@ -25,11 +26,6 @@ namespace NMC::Server {
         constexpr const char* SERVICE_ACCESS_OBSERVE = "observe";
         constexpr const char* SERVICE_ACCESS_USE = "use";
         constexpr const char* SERVICE_ACCESS_CONTROL = "control";
-
-        struct ServiceRouteRequirement {
-            std::string serviceKey;
-            std::string accessLevel;
-        };
 
         std::string normalizeServiceAccessLevel(const std::string& value,
                                                 const std::string& fallback = SERVICE_ACCESS_NONE) {
@@ -483,102 +479,39 @@ namespace NMC::Server {
             return serviceEntryAllows(*it, requiredLevel);
         }
 
-        ServiceRouteRequirement routeAccessRequirement(const httplib::Request& req) {
-            const std::string path = req.path;
-            const std::string method = toUpper(req.method);
-            if (path == "/auth/session"
-                || path == "/auth/session/"
-                || path == "/services/health/monitoring/auth/session"
-                || path == "/services/health/monitoring/auth/session/") {
-                return {};
+        bool claimsAllowRequirement(const nlohmann::json& claims,
+                                    const std::string& serviceKey,
+                                    const std::string& accessLevel) {
+            if (serviceKey == "gail_trading" && claimsAllowServiceAccess(claims, "gail", accessLevel)) {
+                return true;
             }
-            if (path.rfind("/tracey/", 0) == 0) {
-                if (method == "POST") {
-                    if (path == "/tracey/agents/heartbeat" || path.find("/assessment/report") != std::string::npos) {
-                        return {"tracey", SERVICE_ACCESS_USE};
-                    }
-                    return {"tracey", SERVICE_ACCESS_CONTROL};
-                }
-                return {"tracey", SERVICE_ACCESS_OBSERVE};
-            }
-            if (path.rfind("/gail/trading/", 0) == 0) {
-                if (method == "GET") {
-                    return {"gail_trading", SERVICE_ACCESS_OBSERVE};
-                }
-                return {"gail_trading", SERVICE_ACCESS_CONTROL};
-            }
-            if (path.rfind("/aarnn/", 0) == 0) {
-                if (path == "/aarnn/proxy/runtime") {
-                    return {"aarnn", SERVICE_ACCESS_USE};
-                }
-                if (path == "/aarnn/proxy/control") {
-                    return {"aarnn", SERVICE_ACCESS_CONTROL};
-                }
-                if (method == "GET"
-                    && (path == "/aarnn/endpoints" || path == "/aarnn/inventory"
-                        || path == "/aarnn/runtime/resources")) {
-                    return {"aarnn", SERVICE_ACCESS_OBSERVE};
-                }
-                return {"aarnn", SERVICE_ACCESS_CONTROL};
-            }
-            if (path.rfind("/vcluster/", 0) == 0) {
-                // Creating or changing a vcluster runs a caller-chosen workload
-                // with namespaced RBAC through Continuum's cluster credentials,
-                // and get-config returns the vcluster admin kubeconfig, so
-                // both need control (NMC-G06). Read-only views stay observe.
-                if (method != "GET" || path.rfind("/vcluster/get-config/", 0) == 0) {
-                    return {"continuum", SERVICE_ACCESS_CONTROL};
-                }
-                return {"continuum", SERVICE_ACCESS_OBSERVE};
-            }
-            if (path == "/hosts/maintenance" || path.rfind("/hosts/maintenance/", 0) == 0) {
-                // Starting, aborting or resuming maintenance drains Slurm,
-                // Kubernetes and host services and can reboot a host.
-                return {"continuum", method == "GET" ? SERVICE_ACCESS_OBSERVE : SERVICE_ACCESS_CONTROL};
-            }
-            if (path.rfind("/github/actions/", 0) == 0) {
-                return {"github_actions", method == "GET" ? SERVICE_ACCESS_OBSERVE : SERVICE_ACCESS_CONTROL};
-            }
-            if (path.rfind("/connections", 0) == 0
-                || path == "/node/recruit"
-                || path == "/k8s/refiner/scale"
-                || path == "/k8s/workload/logs"
-                || path == "/k8s/deployment/image-rollout"
-                || path == "/k8s/octobot/configuration"
-                || path == "/k8s/aarnn/fpv-storage"
-                || path == "/k8s/deployment/restart"
-                || path == "/devices/controllers/event-subscriptions"
-                || path == "/devices/controllers/actions"
-                || path == "/providers/compute/instances/create"
-                || path == "/providers/compute/instances/action") {
-                return {"continuum", SERVICE_ACCESS_CONTROL};
-            }
-            if (path == "/k8s/deployment/recovery-status"
-                    || path == "/k8s/statefulset/status") {
-                return {"continuum", SERVICE_ACCESS_OBSERVE};
-            }
-            if (path == "/k8s/deployment/events" && method == "GET") {
-                return {"continuum", SERVICE_ACCESS_OBSERVE};
-            }
-            if (path == "/k8s/node-resources" && method == "GET") {
-                return {"continuum", SERVICE_ACCESS_OBSERVE};
-            }
-            if (method == "GET") {
-                return {"continuum", SERVICE_ACCESS_OBSERVE};
-            }
-            return {"continuum", SERVICE_ACCESS_USE};
+            return claimsAllowServiceAccess(claims, serviceKey, accessLevel);
         }
 
+        // Every route's requirement comes from the explicit table in
+        // RouteAccess.cpp (G5). In the NMC_AUTHZ_TIGHTENED_ROUTES=warn
+        // rollout phase, a caller that only holds the level a raised route
+        // needed before G5 is let through and logged, so an unexpected
+        // client shows up in the journal instead of failing.
         bool claimsAllowRoute(const nlohmann::json& claims, const httplib::Request& req) {
-            const ServiceRouteRequirement requirement = routeAccessRequirement(req);
+            const RouteAccess::Requirement requirement = RouteAccess::requirementFor(req.method, req.path);
             if (requirement.serviceKey.empty()) {
                 return true;
             }
-            if (requirement.serviceKey == "gail_trading"
-                && claimsAllowServiceAccess(claims, "gail", requirement.accessLevel)) {
+            if (claimsAllowRequirement(claims, requirement.serviceKey, requirement.accessLevel)) {
                 return true;
             }
-            return claimsAllowServiceAccess(claims, requirement.serviceKey, requirement.accessLevel);
+            if (!requirement.legacyAccessLevel.empty()
+                && RouteAccess::tightenedRoutesWarnOnly()
+                && claimsAllowRequirement(claims, requirement.serviceKey, requirement.legacyAccessLevel)) {
+                std::cerr << "[WARN] authz: " << firstStringValue(claims, {"user"}, "unknown")
+                          << " holds " << requirement.serviceKey << ":" << requirement.legacyAccessLevel
+                          << " but " << req.method << " " << req.path << " now needs "
+                          << requirement.serviceKey << ":" << requirement.accessLevel
+                          << "; allowed because NMC_AUTHZ_TIGHTENED_ROUTES=warn" << std::endl;
+                return true;
+            }
+            return false;
         }
 
         nlohmann::json serviceTokenClaims() {
