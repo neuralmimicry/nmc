@@ -47,6 +47,7 @@ set(NMC_CLIENT_SOURCES
         src/Commands/BucketCommands.cpp
         src/Commands/ConnectionCommands.cpp
         src/Commands/DeviceCommands.cpp
+        src/Commands/HostCommands.cpp
         src/Commands/GailCommands.cpp
         src/Commands/GithubActionsCommands.cpp
         src/Commands/K8sCommands.cpp

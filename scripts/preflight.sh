@@ -142,6 +142,9 @@ run "$SERVER_BUILD_DIR/nmc_tracey_discovery_auth_test"
 log "verifying the bounded central-auth cache (unit)"
 run "$SERVER_BUILD_DIR/nmc_bounded_lru_cache_test"
 
+log "verifying the planned host maintenance state machine (unit, fakes only)"
+run "$SERVER_BUILD_DIR/nmc_host_maintenance_test"
+
 log "running functional server authorisation integration test"
 run env NMC_SERVER_BIN="$SERVER_BIN" python3 tests/functional/server_authz_integration_test.py
 

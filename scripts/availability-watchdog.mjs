@@ -106,6 +106,7 @@ export const CLI_MAX_BUFFER_BYTES = 32 * 1024 * 1024;
 export async function nmc(args) {
   if (args[0] === 'k8s' && args[1] === 'node-resources') return localLiveness('/k8s/node-resources', {node: args[2]});
   if (args[0] === 'tracey' && args[1] === 'agents') return localLiveness('/tracey/agents', {});
+  if (args[0] === 'host' && args[1] === 'maintenance' && args[2] === 'list') return localLiveness('/hosts/maintenance', {});
   return unwrap((await execute('/usr/bin/nmc', [...args, '--output', 'json'], {timeout: args[0] === 'device' && args[1] === 'diagnostics' ? 35000 : 15000, maxBuffer: CLI_MAX_BUFFER_BYTES})).stdout);
 }
 const targetArgs = (c, t) => ['--cluster-id', c.cluster_id, '--namespace', t.namespace, '--deployment', t.deployment];
@@ -132,6 +133,9 @@ export async function collect(c, api = nmc, probe = tcp) {
   await Promise.all([
     (async () => { s.health = await observed(() => api(['server', 'health'])); })(),
     (async () => { s.inventory = await observed(() => api(['device', 'inventory'])); })(),
+    // Planned maintenance owns its hosts: a host NMC drained or is rebooting
+    // must never be power-cycled as an outage.
+    (async () => { s.maintenance = await observed(() => api(['host', 'maintenance', 'list'])); })(),
     (async () => { s.conductor = await observed(() => api(['k8s', 'deployment-status', ...targetArgs(c, c.conductor)])); })(),
     (async () => { s.conductor_recovery = await observed(() => api(['k8s', 'recovery-status', ...targetArgs(c, c.conductor)])); })(),
     ...c.hosts.map(async h => {
@@ -165,13 +169,37 @@ export async function collect(c, api = nmc, probe = tcp) {
 // - healthy: positive evidence the host is alive (TCP answers, or a fresh
 //   Ready/renewing Lease or healthy Tracey agent);
 // - unknown: evidence missing, stale or not yet conclusive;
-// - ineligible: the inventory no longer matches the commissioned identity.
+// - ineligible: the inventory no longer matches the commissioned identity;
+// - maintenance: NMC holds the host for planned maintenance (drain, reboot,
+//   upgrade or a manual hold), so it is down on purpose.
 // Only eligible ever authorizes an action. Unknown is never proof of failure,
 // but neither is it proof of recovery (see Watchdog.tick).
+// Planned maintenance view for one host: 'maintenance' while NMC holds it,
+// or any other device its controller powers (a chassis action reaches them
+// all); null when it does not; 'unknown' when the view is missing or stale,
+// because a host that may be rebooting on purpose is never proven down.
+export function maintenanceEvidence(s, h, now = Date.now(), inv = null) {
+  const m = s.maintenance;
+  if (!m?.value || !fresh(m.observed_at_unix_ms, now) || !Array.isArray(m.value.hosts)) return {state: 'unknown', reason: `Planned maintenance view unavailable${m?.error ? ` (${m.error})` : ''}`};
+  if (m.value.state_available === false) return {state: 'unknown', reason: 'Planned maintenance state unavailable on Continuum'};
+  const held = id => {
+    const entry = m.value.hosts.find(x => x?.host_id === id);
+    return {entry, held: entry?.under_maintenance === true || (Array.isArray(m.value.under_maintenance) && m.value.under_maintenance.includes(id))};
+  };
+  const own = held(h.device_id);
+  if (own.held) return {state: 'maintenance', reason: `Under planned maintenance${own.entry?.maintenance_id ? ` ${own.entry.maintenance_id}` : ''} (${own.entry?.state ?? 'held'})`};
+  const controller = inv?.controllers?.find(x => x.id === h.controller_id);
+  for (const id of Array.isArray(controller?.manages) ? controller.manages : []) {
+    if (id !== h.device_id && held(id).held) return {state: 'maintenance', reason: `Controller ${h.controller_id} also powers ${id}, which is under planned maintenance`};
+  }
+  return null;
+}
 export function hostEvidence(c, s, h, inv, now = Date.now()) {
   const observedFresh = o => o?.value && fresh(o.observed_at_unix_ms, now);
   const unknown = reason => ({state: 'unknown', reason});
   const healthy = reason => ({state: 'healthy', reason});
+  const maintenance = maintenanceEvidence(s, h, now, inv);
+  if (maintenance) return maintenance;
   const o = s.hosts?.find(x => x.id === h.device_id);
   const dev = inv.devices?.find(x => x.id === h.device_id);
   const controller = inv.controllers?.find(x => x.id === h.controller_id);

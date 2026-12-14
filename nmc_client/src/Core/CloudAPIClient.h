@@ -138,6 +138,12 @@ namespace NMC::Core {
         Models::CloudResponse getControllerDiagnostics(const std::string& controllerId);
         Models::CloudResponse configureControllerEventSubscription(const nlohmann::json& request);
         Models::CloudResponse executeControllerAction(const nlohmann::json& request);
+        // Planned host maintenance (docs/HOST_MAINTENANCE.md).
+        Models::CloudResponse listHostMaintenance();
+        Models::CloudResponse getHostMaintenanceStatus(const std::string& hostId);
+        Models::CloudResponse startHostMaintenance(const nlohmann::json& request);
+        Models::CloudResponse abortHostMaintenance(const nlohmann::json& request);
+        Models::CloudResponse resumeHostMaintenance(const nlohmann::json& request);
         Models::CloudResponse resumeK8sCluster(const std::string& id);
         Models::CloudResponse suspendK8sCluster(const std::string& id);
 

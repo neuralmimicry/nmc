@@ -531,6 +531,11 @@ namespace NMC::Server {
                 }
                 return {"continuum", SERVICE_ACCESS_OBSERVE};
             }
+            if (path == "/hosts/maintenance" || path.rfind("/hosts/maintenance/", 0) == 0) {
+                // Starting, aborting or resuming maintenance drains Slurm,
+                // Kubernetes and host services and can reboot a host.
+                return {"continuum", method == "GET" ? SERVICE_ACCESS_OBSERVE : SERVICE_ACCESS_CONTROL};
+            }
             if (path.rfind("/github/actions/", 0) == 0) {
                 return {"github_actions", method == "GET" ? SERVICE_ACCESS_OBSERVE : SERVICE_ACCESS_CONTROL};
             }

@@ -3,8 +3,10 @@
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
+#include <functional>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace NMC::Server {
 
@@ -41,6 +43,23 @@ public:
     /** Reconcile an operator-configured Redfish event subscription with durable audit. */
     void handleEventSubscription(const httplib::Request& req, httplib::Response& res);
 
+    /**
+     * Install a check consulted before every controller power action. It
+     * receives the target device id and every device the controller manages
+     * (a chassis action powers them all), and returns a non-empty reason to
+     * refuse, for example while one of them is under planned maintenance. An
+     * empty function removes the check.
+     */
+    using PowerActionGate = std::function<std::string(const std::string& deviceId, const std::vector<std::string>& managed)>;
+    void setPowerActionGate(PowerActionGate gate);
+
+    /**
+     * Whether the verified inventory has a device with this id: "present",
+     * "absent", "no_inventory" (no inventory path is configured, so no power
+     * action can run) or "unavailable" (configured but unreadable or invalid).
+     */
+    std::string inventoryPresence(const std::string& deviceId) const;
+
 private:
     struct Inventory {
         nlohmann::json document{nlohmann::json::object()};
@@ -66,6 +85,7 @@ private:
 
     std::string inventoryPath_;
     mutable std::mutex actionMutex_;
+    PowerActionGate powerActionGate_; // guarded by actionMutex_
 };
 
 } // namespace NMC::Server

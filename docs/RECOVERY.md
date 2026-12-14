@@ -192,7 +192,13 @@ applications remain unavailable. Preserve both audit files when investigating;
 do not erase them to retry an outage.
 
 Create the configured inhibit file for maintenance/rolling delivery and remove it
-only after the owner of the operation releases the target. Deploy the observer
+only after the owner of the operation releases the target. Planned maintenance of
+a single host does not need the inhibit file: Continuum's host maintenance
+workflow ([HOST_MAINTENANCE.md](HOST_MAINTENANCE.md)) drains, maintains and
+rejoins a host, and while it holds the host the server refuses BMC power actions
+on it (`423 host_under_maintenance`). The observer classifies the host as
+`maintenance` and never eligible, and an unreadable maintenance view holds every
+host. Deploy the observer
 outside qc01's NFS/PostgreSQL failure domain, using local Spirit storage. Recovery
 requires fresh direct host/NodeLease and dependency evidence over repeated samples.
 Application readiness, metrics and public routes are collected separately and

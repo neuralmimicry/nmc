@@ -39,6 +39,10 @@
 namespace NMC::Server {
     class K8sHandlers; // Forward declaration
     class DeviceManagement; // Forward declaration
+    namespace HostMaintenance {
+        class Engine;
+        class EstatePorts;
+    }
 }
 
 
@@ -373,6 +377,11 @@ namespace NMC::Server {
         void registerDomainProxyRoutes(httplib::Server& svr, const RouteGuard& guard);
         void registerTraceyRoutes(httplib::Server& svr, const RouteGuard& guard);
         void registerGitHubActionsRoutes(httplib::Server& svr, const RouteGuard& guard);
+        void registerHostMaintenanceRoutes(httplib::Server& svr, const RouteGuard& guard);
+        void initHostMaintenance();
+        void handleHostMaintenanceList(const httplib::Request& req, httplib::Response& res);
+        void handleHostMaintenanceStatus(const httplib::Request& req, httplib::Response& res);
+        void handleHostMaintenanceMutation(const httplib::Request& req, httplib::Response& res, const std::string& operation);
         void handleGitHubActionsWorkflow(const httplib::Request& req, httplib::Response& res);
         void handleGitHubActionsDispatch(const httplib::Request& req, httplib::Response& res);
         void handleGitHubActionsTask(const httplib::Request& req, httplib::Response& res);
@@ -572,6 +581,12 @@ namespace NMC::Server {
         // Declare an instance of K8sHandlers
         std::unique_ptr<K8sHandlers> k8sHandlers;
         std::unique_ptr<DeviceManagement> deviceManagement;
+        // Planned host maintenance (drain -> maintain -> rejoin). The ports
+        // outlive the engine that drives them; ~APIRoutes stops the engine
+        // and clears the DeviceManagement power-action gate first.
+        std::unique_ptr<HostMaintenance::EstatePorts> hostMaintenancePorts;
+        std::unique_ptr<HostMaintenance::Engine> hostMaintenance;
+        std::string hostMaintenanceConfigError;
         std::unique_ptr<OpenStackClient> openStackClient;
         std::unique_ptr<OpenShiftClient> openShiftClient;
         std::unique_ptr<ProxmoxClient> proxmoxClient;

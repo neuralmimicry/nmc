@@ -2,6 +2,8 @@
 #include "APIRoutes.h"
 #include "K8sHandlers.h"
 #include "DeviceManagement.h"
+#include "HostMaintenance.h"
+#include "HostMaintenanceAdapters.h"
 #include "VersionCheck.h"
 #include "Utils.h"
 #include <cstdlib>
@@ -584,6 +586,11 @@ namespace NMC::Server {
         std::string proxmoxUrl = proxmoxUrlEnv ? proxmoxUrlEnv : openStackUrl;
         proxmoxClient = std::make_unique<ProxmoxClient>(proxmoxUrl);
 
+        // Planned host maintenance needs the device, Tracey and AARNN state
+        // above; its background worker starts here and holds power actions
+        // for any host with an open maintenance record.
+        initHostMaintenance();
+
         // Enable logging of all requests
         svr.set_logger([this](const httplib::Request& req, const httplib::Response& res) {
             logRequest(req, res);
@@ -607,6 +614,7 @@ namespace NMC::Server {
         registerReleaseOperateRoutes(svr, guard);
         registerDomainProxyRoutes(svr, guard);
         registerGitHubActionsRoutes(svr, guard);
+        registerHostMaintenanceRoutes(svr, guard);
 
         registerTraceyRoutes(svr, guard);
 
@@ -637,6 +645,12 @@ namespace NMC::Server {
     // it manages when it's instantiated, which happens when the APIRoutes destructor
     // is defined.
     APIRoutes::~APIRoutes() {
+        if (hostMaintenance) {
+            hostMaintenance->stop();
+        }
+        if (deviceManagement) {
+            deviceManagement->setPowerActionGate({});
+        }
         stopTraceyDiscovery.store(true);
         stopAarnnDiscovery.store(true);
         if (providerComputeJobs) {
