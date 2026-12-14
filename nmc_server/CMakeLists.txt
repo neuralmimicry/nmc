@@ -213,6 +213,7 @@ set(NMC_SERVER_SOURCES
         src/Core/HostMaintenance.cpp
         src/Core/HostMaintenanceAdapters.cpp
         src/Core/HttpServerTuning.cpp
+        src/Core/RouteAccess.cpp
         src/Core/K8sHandlers.cpp
         src/Core/K8sHandlers_Recovery.cpp
         src/Core/DeviceManagement.cpp
@@ -310,10 +311,19 @@ if (NMC_SERVER_BUILD_TESTS)
     target_link_libraries(nmc_host_maintenance_test PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
     target_compile_definitions(nmc_host_maintenance_test PRIVATE
             NMC_HOST_MAINTENANCE_EXAMPLE="${CMAKE_SOURCE_DIR}/../packaging/host-maintenance.example.json")
+    # Reads the route registrations from the sources, so a new route without
+    # a RouteAccess rule fails the build's tests (G5).
+    add_executable(nmc_route_access_test
+            ${CMAKE_SOURCE_DIR}/../tests/unit/route_access_test.cpp
+            src/Core/RouteAccess.cpp
+    )
+    target_compile_definitions(nmc_route_access_test PRIVATE
+            NMC_ROUTE_SOURCE_DIR="${CMAKE_SOURCE_DIR}/src/Core")
     if (CMAKE_CXX_COMPILER_ID MATCHES "(GNU|Clang)")
         target_compile_options(nmc_tracey_discovery_auth_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
         target_compile_options(nmc_bounded_lru_cache_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
         target_compile_options(nmc_host_maintenance_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        target_compile_options(nmc_route_access_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
 endif()
 

@@ -1,5 +1,6 @@
 // server/APIRoutes.cpp
 #include "APIRoutes.h"
+#include "RouteAccess.h"
 #include "K8sHandlers.h"
 #include "DeviceManagement.h"
 #include "HostMaintenance.h"
@@ -606,6 +607,12 @@ namespace NMC::Server {
             }
             return true;
         };
+
+        if (RouteAccess::tightenedRoutesWarnOnly()) {
+            std::cerr << "[WARN] NMC_AUTHZ_TIGHTENED_ROUTES=warn: callers holding only the pre-G5 level of a "
+                         "raised route are let through and logged. Set it to enforce (or unset it) once the "
+                         "journal shows none." << std::endl;
+        }
 
         registerDocsAndAuthRoutes(svr, guard);
         registerControlMetadataRoutes(svr, guard);

@@ -40,7 +40,7 @@ def function_body(source: str, signature: str) -> str | None:
 def main() -> int:
     route_source = read_route_registration_source()
     handler = read_text(ROOT / "nmc_server/src/Core/K8sHandlers.cpp")
-    auth = read_text(ROOT / "nmc_server/src/Core/APIRoutes_ControlSurface.cpp")
+    route_access = read_text(ROOT / "nmc_server/src/Core/RouteAccess.cpp")
     client = read_text(ROOT / "nmc_client/src/Core/CloudAPIClient.cpp")
     command = read_text(ROOT / "nmc_client/src/Commands/K8sCommands.cpp")
     registration = read_text(ROOT / "nmc_client/src/main.cpp")
@@ -53,7 +53,7 @@ def main() -> int:
     failures: list[str] = []
     if 'svr.Get("/k8s/node-resources"' not in route_source or "handleGetNodeResources(req, res)" not in route_source:
         failures.append("the read-only node-resources server route is not wired to its handler")
-    if 'path == "/k8s/node-resources" && method == "GET"' not in auth or "SERVICE_ACCESS_OBSERVE" not in auth:
+    if '{"GET", "/k8s/node-resources", false, "continuum", "observe", ""}' not in route_access:
         failures.append("GET /k8s/node-resources is not explicitly observe-authorised")
     if body is None:
         failures.append("the node resource handler is missing")
