@@ -118,6 +118,7 @@ namespace {
     // A concrete path that the registered pattern matches.
     std::string samplePath(const std::string& pattern) {
         static const std::vector<std::pair<std::string, std::string>> substitutions = {
+                {"([0-9]{8}T[0-9]{6}Z-[0-9a-f]{8})", "20261216T093000Z-1a2b3c4d"},
                 {"([0-9a-fA-F-]{36})", "123e4567-e89b-12d3-a456-426614174000"},
                 {"([0-9a-f]{32})", "0123456789abcdef0123456789abcdef"},
                 {"([0-9]{1,20})", "42"},
@@ -179,6 +180,12 @@ namespace {
         }
         if (path == "/hosts/maintenance" || path.rfind("/hosts/maintenance/", 0) == 0) {
             return {"continuum", method == "GET" ? "observe" : "control"};
+        }
+        // Born after G5 at these levels: a deploy run is a release action, and
+        // its log may echo estate detail.
+        if (path.rfind("/deploy/", 0) == 0) {
+            const bool log = path.size() > 4 && path.compare(path.size() - 4, 4, "/log") == 0;
+            return {"continuum", (method == "GET" && !log) ? "observe" : "control"};
         }
         if (path.rfind("/github/actions/", 0) == 0) {
             return {"github_actions", method == "GET" ? "observe" : "control"};
@@ -376,6 +383,11 @@ int main() {
     expect("GET", "/services/health/monitoring/auth/session/", "", "", "", true,
            "the monitoring session route needs no service claim");
     expect("POST", "/hosts/maintenance/start", "continuum", "control", "", true, "maintenance start stays control");
+    expect("POST", "/deploy/runs", "continuum", "control", "", true, "queueing a deploy run needs control");
+    expect("GET", "/deploy/runs/20261216T093000Z-1a2b3c4d/log", "continuum", "control", "", true,
+           "a deploy log needs control");
+    expect("GET", "/deploy/runs/20261216T093000Z-1a2b3c4d", "continuum", "observe", "", true,
+           "a deploy run's status is observable");
     expect("GET", "/not/a/route", "continuum", "observe", "", false, "an unmapped read defaults to observe");
     expect("POST", "/not/a/route", "continuum", "control", "", false, "an unmapped write defaults to control");
     expect("DELETE", "/not/a/route", "continuum", "control", "", false, "an unmapped delete defaults to control");

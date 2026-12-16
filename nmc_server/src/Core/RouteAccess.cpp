@@ -184,6 +184,13 @@ namespace NMC::Server::RouteAccess {
                 {"POST", "/hosts/maintenance/start", false, "continuum", "control", ""},
                 {"POST", "/hosts/maintenance/abort", false, "continuum", "control", ""},
                 {"POST", "/hosts/maintenance/resume", false, "continuum", "control", ""},
+                // Allowlisted site playbooks run by the estate deploy runner.
+                // Queueing a run (or reading its log) is a release action.
+                {"GET", "/deploy/playbooks", false, "continuum", "observe", ""},
+                {"GET", "/deploy/runs", false, "continuum", "observe", ""},
+                {"POST", "/deploy/runs", false, "continuum", "control", ""},
+                {"GET", R"(/deploy/runs/([0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}))", true, "continuum", "observe", ""},
+                {"GET", R"(/deploy/runs/([0-9]{8}T[0-9]{6}Z-[0-9a-f]{8})/log)", true, "continuum", "control", ""},
 
                 // APIRoutes_Tracey.cpp: agents post heartbeats and assessment
                 // reports with tracey:use; agent control needs control.

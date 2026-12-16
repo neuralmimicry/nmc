@@ -5,6 +5,7 @@
 #include "DeviceManagement.h"
 #include "HostMaintenance.h"
 #include "HostMaintenanceAdapters.h"
+#include "DeployRuns.h"
 #include "VersionCheck.h"
 #include "Utils.h"
 #include <cstdlib>
@@ -591,6 +592,7 @@ namespace NMC::Server {
         // above; its background worker starts here and holds power actions
         // for any host with an open maintenance record.
         initHostMaintenance();
+        initDeployRuns();
 
         // Enable logging of all requests
         svr.set_logger([this](const httplib::Request& req, const httplib::Response& res) {
@@ -622,6 +624,7 @@ namespace NMC::Server {
         registerDomainProxyRoutes(svr, guard);
         registerGitHubActionsRoutes(svr, guard);
         registerHostMaintenanceRoutes(svr, guard);
+        registerDeployRoutes(svr, guard);
 
         registerTraceyRoutes(svr, guard);
 

@@ -300,6 +300,12 @@ namespace NMC::Core {
 
         // Allowlisted GitHub Actions task control through Continuum.
         Models::CloudResponse getGithubActionsWorkflow(const std::string& workflowId = {});
+        // Allowlisted SwarmHPC site playbooks, run by the estate deploy runner.
+        Models::CloudResponse getDeployPlaybooks();
+        Models::CloudResponse getDeployRuns(const std::string& limit = {});
+        Models::CloudResponse queueDeployRun(const std::string& playbook, bool apply);
+        Models::CloudResponse getDeployRun(const std::string& runId);
+        Models::CloudResponse getDeployRunLog(const std::string& runId);
         Models::CloudResponse dispatchGithubActionsTask(const nlohmann::json& request);
         Models::CloudResponse getGithubActionsTask(const std::string& taskId);
         Models::CloudResponse getGithubActionsRun(const std::string& runId, const std::string& taskId);

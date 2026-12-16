@@ -4,6 +4,7 @@
 #include "Commands/BucketCommands.h"
 #include "Commands/AarnnCommands.h"
 #include "Commands/GithubActionsCommands.h"
+#include "Commands/DeployCommands.h"
 #include "Commands/K8sCommands.h"
 #include "Commands/VClusterCommands.h"
 #include "Commands/ModelCommands.h"
@@ -145,6 +146,7 @@ int main(int argc, char* argv[]) {
     parser.registerCommand(providerCmd);
 
     parser.registerCommand(std::make_shared<NMC::Commands::GithubActionsCommand>(apiClient));
+    parser.registerCommand(std::make_shared<NMC::Commands::DeployCommand>(apiClient));
 
     auto serverCmd = std::make_shared<NMC::Commands::ServerCommand>(apiClient);
     serverCmd->addSubcommand(std::make_shared<NMC::Commands::ServerHealthCommand>(apiClient));

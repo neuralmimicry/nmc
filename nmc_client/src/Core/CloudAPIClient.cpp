@@ -1826,6 +1826,34 @@ namespace NMC::Core {
         return processHttpResponse(res, "Configured GitHub Actions workflow retrieved.");
     }
 
+    Models::CloudResponse CloudAPIClient::getDeployPlaybooks() {
+        auto res = cli->Get("/deploy/playbooks");
+        return processHttpResponse(res, "Deploy playbooks retrieved.");
+    }
+
+    Models::CloudResponse CloudAPIClient::getDeployRuns(const std::string& limit) {
+        std::string path = "/deploy/runs";
+        if (!limit.empty()) path += "?limit=" + encodeQueryValue(limit);
+        auto res = cli->Get(path);
+        return processHttpResponse(res, "Deploy runs retrieved.");
+    }
+
+    Models::CloudResponse CloudAPIClient::queueDeployRun(const std::string& playbook, bool apply) {
+        const nlohmann::json request = {{"playbook", playbook}, {"apply", apply}};
+        auto res = cli->Post("/deploy/runs", request.dump(), "application/json");
+        return processHttpResponse(res, apply ? "Deploy queued." : "Rehearsal queued.");
+    }
+
+    Models::CloudResponse CloudAPIClient::getDeployRun(const std::string& runId) {
+        auto res = cli->Get("/deploy/runs/" + encodeQueryValue(runId));
+        return processHttpResponse(res, "Deploy run retrieved.");
+    }
+
+    Models::CloudResponse CloudAPIClient::getDeployRunLog(const std::string& runId) {
+        auto res = cli->Get("/deploy/runs/" + encodeQueryValue(runId) + "/log");
+        return processHttpResponse(res, "Deploy log retrieved.");
+    }
+
     Models::CloudResponse CloudAPIClient::dispatchGithubActionsTask(const nlohmann::json& request) {
         if (!request.is_object()) {
             Models::CloudResponse response;

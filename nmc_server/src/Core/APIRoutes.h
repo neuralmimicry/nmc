@@ -43,6 +43,9 @@ namespace NMC::Server {
         class Engine;
         class EstatePorts;
     }
+    namespace DeployRuns {
+        class Queue;
+    }
 }
 
 
@@ -379,6 +382,8 @@ namespace NMC::Server {
         void registerGitHubActionsRoutes(httplib::Server& svr, const RouteGuard& guard);
         void registerHostMaintenanceRoutes(httplib::Server& svr, const RouteGuard& guard);
         void initHostMaintenance();
+        void registerDeployRoutes(httplib::Server& svr, const RouteGuard& guard);
+        void initDeployRuns();
         void handleHostMaintenanceList(const httplib::Request& req, httplib::Response& res);
         void handleHostMaintenanceStatus(const httplib::Request& req, httplib::Response& res);
         void handleHostMaintenanceMutation(const httplib::Request& req, httplib::Response& res, const std::string& operation);
@@ -587,6 +592,9 @@ namespace NMC::Server {
         std::unique_ptr<HostMaintenance::EstatePorts> hostMaintenancePorts;
         std::unique_ptr<HostMaintenance::Engine> hostMaintenance;
         std::string hostMaintenanceConfigError;
+        // Allowlisted playbook runs, carried out by the estate deploy runner.
+        std::unique_ptr<DeployRuns::Queue> deployRuns;
+        std::string deployConfigError;
         std::unique_ptr<OpenStackClient> openStackClient;
         std::unique_ptr<OpenShiftClient> openShiftClient;
         std::unique_ptr<ProxmoxClient> proxmoxClient;

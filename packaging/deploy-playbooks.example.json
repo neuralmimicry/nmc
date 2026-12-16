@@ -1,0 +1,22 @@
+{
+  "repository": "/srv/swarmhpc",
+  "remote": "origin",
+  "branch": "main",
+  "ansible_dir": "swarmhpc/ansible",
+  "inventory": "inventory/hosts.ini",
+  "timeout_seconds": 3600,
+  "playbooks": {
+    "day2day": {
+      "file": "continuum_tenant_day2day_site.yml",
+      "description": "Day2Day (company and family administration, Athena), with its PostgreSQL database"
+    },
+    "refiner": {
+      "file": "continuum_tenant_refiner_site.yml",
+      "description": "Refiner, the public voice and assistant gateway"
+    },
+    "platform-validate": {
+      "file": "platform_validate_site.yml",
+      "description": "Read-only health checks of every tenant"
+    }
+  }
+}

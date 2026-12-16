@@ -210,6 +210,8 @@ set(NMC_SERVER_SOURCES
         src/Core/APIRoutes_TraceyAdaptiveAssessment.cpp
         src/Core/APIRoutes_TraceyRuntime.cpp
         src/Core/APIRoutes_HostMaintenance.cpp
+        src/Core/APIRoutes_Deploy.cpp
+        src/Core/DeployRuns.cpp
         src/Core/HostMaintenance.cpp
         src/Core/HostMaintenanceAdapters.cpp
         src/Core/HttpServerTuning.cpp
@@ -319,11 +321,19 @@ if (NMC_SERVER_BUILD_TESTS)
     )
     target_compile_definitions(nmc_route_access_test PRIVATE
             NMC_ROUTE_SOURCE_DIR="${CMAKE_SOURCE_DIR}/src/Core")
+    add_executable(nmc_deploy_runs_test
+            ${CMAKE_SOURCE_DIR}/../tests/unit/deploy_runs_test.cpp
+            src/Core/DeployRuns.cpp
+    )
+    target_link_libraries(nmc_deploy_runs_test PRIVATE nlohmann_json::nlohmann_json)
+    target_compile_definitions(nmc_deploy_runs_test PRIVATE
+            NMC_DEPLOY_PLAYBOOKS_EXAMPLE="${CMAKE_SOURCE_DIR}/../packaging/deploy-playbooks.example.json")
     if (CMAKE_CXX_COMPILER_ID MATCHES "(GNU|Clang)")
         target_compile_options(nmc_tracey_discovery_auth_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
         target_compile_options(nmc_bounded_lru_cache_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
         target_compile_options(nmc_host_maintenance_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
         target_compile_options(nmc_route_access_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        target_compile_options(nmc_deploy_runs_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
 endif()
 
