@@ -91,6 +91,28 @@ def find_matching_delimiter(src: str, opening_index: int, opening: str, closing:
     return None
 
 
+def first_call_argument(src: str, opening_index: int) -> str | None:
+    """Return the first top-level argument of the call opened at opening_index."""
+    depth = 0
+    cursor = opening_index
+    while cursor < len(src):
+        skipped = skip_cxx_literal_or_comment(src, cursor)
+        if skipped is not None:
+            cursor = skipped
+            continue
+        char = src[cursor]
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+            if depth == 0:
+                return src[opening_index + 1 : cursor].strip()
+        elif char == "," and depth == 1:
+            return src[opening_index + 1 : cursor].strip()
+        cursor += 1
+    return None
+
+
 def client_function_bodies(src: str) -> List[str]:
     bodies: List[str] = []
     signature_pattern = re.compile(r"\bCloudAPIClient::[A-Za-z_]\w*\s*\(")
@@ -137,11 +159,16 @@ def collect_client_routes(client_src: str) -> List[Route]:
 
     # Calls where the first argument is an expression, e.g.:
     # cli->Get("/tracey/agents/" + id + "/analysis")
-    call_first_arg_pattern = re.compile(
-        r"(?:tempCli|cli)->(Get|Post|Delete|Put|Patch)\(\s*(.*?)\s*(?:,|\))",
-        re.MULTILINE | re.DOTALL,
-    )
-    for method, first_arg_expr in call_first_arg_pattern.findall(src):
+    # cli->Get("/deploy/runs/" + encodeQueryValue(runId) + "/log")
+    # The argument is read up to the call's first top-level comma or its
+    # closing parenthesis, so nested calls such as encodeQueryValue(...)
+    # do not cut the path short.
+    call_pattern = re.compile(r"(?:tempCli|cli)->(Get|Post|Delete|Put|Patch)\(")
+    for call in call_pattern.finditer(src):
+        method = call.group(1)
+        first_arg_expr = first_call_argument(src, call.end() - 1)
+        if first_arg_expr is None:
+            continue
         # Query parameters are part of the client literal but not the route
         # registered by the server. Compare the path portion and ignore the
         # query suffix when collecting the endpoint template.
@@ -258,6 +285,8 @@ def route_matches_endpoint(route: Route, endpoint: str) -> bool:
                         "00000000-0000-0000-0000-000000000000",
                         "1",
                         "12345678901234567890",
+                        # Deploy run IDs: UTC timestamp plus a short hex suffix.
+                        "20261216T150906Z-0123abcd",
                     )
                 )
             return any(re.fullmatch(route.path, candidate) is not None for candidate in candidates)

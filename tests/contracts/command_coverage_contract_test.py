@@ -180,6 +180,28 @@ def collect_server_routes(server_src: str) -> List[Route]:
     return sorted(routes.values(), key=lambda item: (item.method, item.path, item.is_regex))
 
 
+def first_call_argument(src: str, opening_index: int) -> Optional[str]:
+    """Return the first top-level argument of the call opened at opening_index."""
+    depth = 0
+    cursor = opening_index
+    while cursor < len(src):
+        char = src[cursor]
+        if char in "\"'":
+            cursor += 1
+            while cursor < len(src) and src[cursor] != char:
+                cursor += 2 if src[cursor] == "\\" else 1
+        elif char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+            if depth == 0:
+                return src[opening_index + 1 : cursor].strip()
+        elif char == "," and depth == 1:
+            return src[opening_index + 1 : cursor].strip()
+        cursor += 1
+    return None
+
+
 def collect_cloud_method_routes(cloud_src: str) -> Dict[str, List[Route]]:
     src = strip_single_line_comments(cloud_src)
     method_pattern = re.compile(
@@ -211,11 +233,15 @@ def collect_cloud_method_routes(cloud_src: str) -> Dict[str, List[Route]]:
                 continue
             var_paths[var_name].add(path_template)
 
-        call_first_arg_pattern = re.compile(
-            r"(?:tempCli|cli)->(Get|Post|Delete|Put|Patch)\(\s*(.*?)\s*(?:,|\))",
-            re.MULTILINE | re.DOTALL,
-        )
-        for http_method, first_arg_expr in call_first_arg_pattern.findall(body):
+        # Read each call's first argument up to its first top-level comma
+        # or closing parenthesis, so nested calls such as
+        # encodeQueryValue(runId) do not cut the path short.
+        call_pattern = re.compile(r"(?:tempCli|cli)->(Get|Post|Delete|Put|Patch)\(")
+        for call in call_pattern.finditer(body):
+            http_method = call.group(1)
+            first_arg_expr = first_call_argument(body, call.end() - 1)
+            if first_arg_expr is None:
+                continue
             path_template = template_from_cpp_path_expr(first_arg_expr)
             if path_template is not None:
                 routes.add(Route(http_method, path_template, False))
@@ -369,6 +395,8 @@ def endpoint_samples(path: str) -> Sequence[str]:
             "a" * 32,
             "12345",
             "00000000-0000-4000-8000-000000000000",
+            # Deploy run IDs: UTC timestamp plus a short hex suffix.
+            "20261216T150906Z-0123abcd",
         )
         return tuple(path.replace("{var}", candidate) for candidate in candidates)
     if path.endswith("/"):
