@@ -3,9 +3,12 @@ name: Build, Version, and Release
 
 "on":
   pull_request:
+  # Pull request branches are tested by their pull_request run; only the
+  # default branch publishes, so push runs for other branches only doubled
+  # the load on the shared X64 runner.
   push:
     branches:
-      - "**"
+      - main
   workflow_dispatch:
     inputs:
       publish_release:
