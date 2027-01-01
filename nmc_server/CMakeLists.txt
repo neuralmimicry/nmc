@@ -285,6 +285,13 @@ if (PkgConfig_FOUND)
             target_link_libraries(nmc_server PRIVATE PostgreSQL::PostgreSQL)
         endif()
         target_compile_definitions(nmc_server PRIVATE NMC_HAS_LIBPQXX=1)
+        # libpqxx's headers define pqxx::type_name variables in this program that a shared libpqxx
+        # defines too. If the library can see ours, it uses them instead of its own, and both sides
+        # destroy them when the process ends: glibc then aborts ("free(): double free detected")
+        # and the exit code is lost.
+        set(NMC_PRIVATE_SYMBOLS "${CMAKE_CURRENT_SOURCE_DIR}/private-symbols.map")
+        target_link_options(nmc_server PRIVATE "LINKER:--version-script=${NMC_PRIVATE_SYMBOLS}")
+        set_target_properties(nmc_server PROPERTIES LINK_DEPENDS "${NMC_PRIVATE_SYMBOLS}")
     endif()
 endif()
 target_compile_definitions(nmc_server PRIVATE NMC_SERVER_VERSION="${NMC_SERVER_VERSION}")
