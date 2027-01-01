@@ -126,6 +126,10 @@ This harness starts a real `nmc_server` process, points it at local mock HTTP de
 - `test_host_maintenance_routes_require_control` in `server_authz_integration_test.py` checks the observe and control gates of `/hosts/maintenance*`.
 - `test_static_admin_token_never_waits_on_central_auth` in `server_authz_integration_test.py` makes Customers slow and asserts that static-token requests trigger no central-auth lookup.
 
+### 2.3.4 Start, second start and restart
+
+- `tests/functional/server_single_start_test.py` runs real servers. A second start on the same port ends with exit code 1 and leaves the state files byte for byte as they were, cancels no provider job and takes no step of the host maintenance. A restart after a stop, after a kill, after an earlier version and beside a provider command that still runs works at the first attempt. Requests wait until the state is loaded, and a state that cannot be loaded ends the start.
+
 ### 2.4 Continuum dashboard browser safety tests
 
 Location: `tests/functional/`

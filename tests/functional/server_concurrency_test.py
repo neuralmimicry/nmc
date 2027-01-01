@@ -138,6 +138,8 @@ class Server:
             "NMC_GAIL_API_TOKEN": "gail-test-token",
             "NMC_TRACEY_STATE_ROOT": str(pathlib.Path(self._tmp.name) / "state"),
             "NMC_SERVER_STATE_ROOT": str(pathlib.Path(self._tmp.name) / "state"),
+            "NMC_PROVIDER_JOB_STATE_PATH": str(pathlib.Path(self._tmp.name) / "provider-jobs.json"),
+            "NMC_HOST_MAINTENANCE_STATE_PATH": str(pathlib.Path(self._tmp.name) / "host-maintenance.json"),
         })
         if kube_url:
             kube_dir = pathlib.Path(self._tmp.name) / ".kube"

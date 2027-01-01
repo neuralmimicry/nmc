@@ -262,6 +262,8 @@ users:
             "NMC_K8S_HEALTH_MONITOR": "0",
             "NMC_TRACEY_STATE_ROOT": str(home / "state"),
             "NMC_SERVER_STATE_ROOT": str(home / "state"),
+            "NMC_PROVIDER_JOB_STATE_PATH": str(home / "provider-jobs.json"),
+            "NMC_HOST_MAINTENANCE_STATE_PATH": str(home / "host-maintenance.json"),
         })
         self._env = env
         self.process: subprocess.Popen[str] | None = None

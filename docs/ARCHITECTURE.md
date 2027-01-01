@@ -164,6 +164,33 @@ a client that opens hundreds of such connections can still exhaust the pool
 for a few seconds. Per-client connection limits belong in the reverse proxy
 in front of Continuum.
 
+### 3.4 Start: the port first, then everything else
+
+`nmc_server` starts in this order:
+
+1. It checks its settings and the port number.
+2. It takes the port.
+3. It loads the state and starts the workers.
+4. It answers requests.
+
+A start that is refused in steps 1 or 2 has neither read nor changed any state
+and has started no thread. Any failure ends the process with exit code 1 and one
+`The server does not start:` line, in the log file and on stderr.
+
+Requests that arrive in step 3 wait in the kernel's queue and are answered in
+step 4, so nobody reads half of the state. The log says how long that took:
+`NMC Server listening on http://0.0.0.0:8080, 240 ms after it took the port`.
+
+The port belongs to one server. Earlier versions shared it (`SO_REUSEPORT`)
+with every other server of the same user. Connections that a server closed stay
+on its port for about a minute, and they remember how it was taken:
+
+- **A start after an earlier version** finds them, makes sure that nobody
+  listens on the port, and takes it beside them.
+- **Going back to an earlier version** can take about a minute: the earlier
+  version is refused until the connections of the newer one are gone. With
+  `Restart=on-failure` systemd repeats the start until then.
+
 ## 4. Authentication and Identity
 
 Server auth modes:

@@ -178,6 +178,8 @@ class Server:
             "NMC_AARNN_DISCOVERY_ENABLED": "0",
             "NMC_TRACEY_STATUS_BEARER_TOKEN": STATUS_BEARER,
             "NMC_TRACEY_STATE_ROOT": str(pathlib.Path(self._tmp.name) / "state"),
+            "NMC_PROVIDER_JOB_STATE_PATH": str(pathlib.Path(self._tmp.name) / "provider-jobs.json"),
+            "NMC_HOST_MAINTENANCE_STATE_PATH": str(pathlib.Path(self._tmp.name) / "host-maintenance.json"),
         })
         env.update(extra_env)
         self._env = env
