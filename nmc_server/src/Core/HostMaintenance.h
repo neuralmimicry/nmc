@@ -374,6 +374,7 @@ private:
     std::deque<Json> recentEvents_;
     std::set<std::string> busy_;                ///< hosts with a step in flight
     Counters counters_;
+    bool stateLocked_{false};                   ///< the state was read under this process's lock
     bool stateUnavailable_{false};
     std::string stateError_;
     bool markerPresent_{false};
@@ -392,6 +393,8 @@ private:
     size_t openCountLocked() const;
     std::vector<std::string> openHostsLocked() const;
     std::vector<std::string> slotHostsLocked() const;
+    std::string markerFile() const;
+    bool lockStateLocked(std::string& error);
     bool persistLocked(std::string& error);
     bool writePersistLocked(std::string& error);
     bool writeMarkerLocked(std::string& error);

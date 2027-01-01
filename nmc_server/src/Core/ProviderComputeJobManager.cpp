@@ -1,5 +1,6 @@
 // Bounded worker queue for provider CLIs. A restart never replays a mutation.
 #include "ProviderComputeJobManager.h"
+#include "StateFileLock.h"
 
 #include <algorithm>
 #include <array>
@@ -114,6 +115,10 @@ bool writeAll(int fd, const char* data, size_t length) {
 }
 
 } // namespace
+
+std::filesystem::path ProviderComputeJobManager::statePathFromEnvironment() {
+    return defaultStatePath();
+}
 
 ProviderComputeJobManager::ProviderComputeJobManager(AuditSink auditSink)
         : statePath_(defaultStatePath()), auditSink_(std::move(auditSink)) {
@@ -400,6 +405,13 @@ void ProviderComputeJobManager::loadState() {
     if (statePath_.empty() || !statePath_.is_absolute() || parent.empty() ||
         !std::filesystem::is_directory(parent, ec) || ec || std::filesystem::is_symlink(parent, ec)) {
         std::cerr << "[WARN] Provider job state path is not an absolute path in a persistent directory." << std::endl;
+        return;
+    }
+    // Jobs are loaded here only, so without the lock the queue stays closed
+    // until the next start, even if the folder becomes writable before that.
+    const StateFileLocks::Result lock = StateFileLocks::ofThisProcess().take(statePath_);
+    if (!lock.held()) {
+        std::cerr << "[WARN] Provider jobs are not loaded: " << lock.why << std::endl;
         return;
     }
 

@@ -31,6 +31,9 @@ namespace NMC::Server {
             std::function<nlohmann::json(int64_t)> snapshotBuilder;
         };
 
+        /// Where the snapshot is when no path is configured.
+        static std::filesystem::path defaultSnapshotPath();
+
         explicit ServerStateStore(Config config);
         ~ServerStateStore();
 

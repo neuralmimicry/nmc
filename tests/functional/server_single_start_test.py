@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Two servers never share a port, and a restart is never held up by what the
-server before it left behind.
+Two servers never share a port or a state file, and a restart is never held up
+by what the server before it left behind.
 
 A second server would answer a part of the requests from a state of its own,
 overwrite the state file of the first, cancel its provider jobs and go on with
@@ -191,22 +191,29 @@ def leave_old_connections(port: int) -> socket.socket:
     return client
 
 
+def free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
 # --- a second server -------------------------------------------------------
 
-def test_second_start_on_the_same_port() -> None:
-    """With the same settings, so that it would use the state files of the first."""
+def second_start(same_port: bool) -> list[str]:
+    """All that a second start with the same settings does wrong beside a running server."""
     first = FirstServer()
     wrong = []
     try:
         first.start()
+        pid = first.server._process.pid
         before, calls = first.contents(), first.calls.read_text()
         first.freeze()  # so that every change comes from the second one
-        code, output = start_again(first.server, first.server.port)
+        code, output = start_again(first.server, first.server.port if same_port else free_port())
         after = first.contents()
         if code != 1:
             wrong.append("it stayed up" if code is None else f"it ended with {code}")
-        if f"Port {first.server.port} could not be taken: a server answers on it." not in output:
-            wrong.append(f"it did not say that the port is in use: {output[-400:]!r}")
+        if f"is already in use by pid {pid}." not in output:
+            wrong.append(f"it did not say who uses the state: {output[-400:]!r}")
         wrong += [f"it changed the file with the {name}" for name in before if before[name] != after[name]]
         if first.jobs() != ["queued", "running", "running"]:
             wrong.append(f"the provider jobs are now {first.jobs()}")
@@ -218,6 +225,16 @@ def test_second_start_on_the_same_port() -> None:
     finally:
         first.signal(signal.SIGCONT)
         first.stop()
+    return wrong
+
+
+def test_second_start_on_the_same_port() -> None:
+    wrong = second_start(same_port=True)
+    assert not wrong, "; ".join(wrong)
+
+
+def test_second_start_on_another_port() -> None:
+    wrong = second_start(same_port=False)
     assert not wrong, "; ".join(wrong)
 
 
@@ -266,6 +283,8 @@ def restart_after(signal_number: int) -> None:
     try:
         server.start()
         client = leave_old_connections(server.port)
+        locks = list(pathlib.Path(server._env["NMC_SERVER_STATE_ROOT"]).glob("*.lock"))
+        assert len(locks) == 2, f"lock files that would be left over: {locks}"
         server._process.send_signal(signal_number)
         server._process.wait(timeout=10)
         assert connections(server.port, TIME_WAIT), "no old connection is left: this would show nothing"
@@ -304,7 +323,7 @@ def test_start_after_an_earlier_version() -> None:
 
 
 def test_restart_beside_a_command_that_still_runs() -> None:
-    """A provider command outlives a killed server. It must not hold the port."""
+    """A provider command outlives a killed server. It must hold neither the lock nor the port."""
     first = FirstServer()
     try:
         first.start()
@@ -369,6 +388,50 @@ def test_state_that_cannot_be_loaded_ends_the_start() -> None:
         server.stop()
 
 
+# --- the folders -----------------------------------------------------------
+
+def test_lock_files() -> None:
+    first = FirstServer()
+    try:
+        first.start()
+        for name, path in first.files.items():
+            lock = path.with_name(path.name + ".lock")
+            assert lock.read_text() == f"{first.server._process.pid}\n", (name, lock.read_text())
+            assert lock.stat().st_mode & 0o777 == 0o600, name
+    finally:
+        first.stop()
+
+
+def test_folder_that_cannot_be_locked() -> None:
+    server = new_server()
+    (home(server) / "file").write_text("")
+    server._env["NMC_SERVER_STATE_ROOT"] = str(home(server) / "file" / "state")
+    try:
+        code, output = start_again(server, server.port)
+        assert code == 1, code
+        assert "file/state is missing or not writable: Not a directory." in output, output
+    finally:
+        server.stop()
+
+
+def test_closed_without_their_folder() -> None:
+    """Provider operations and host maintenance stay closed, and the server runs."""
+    nowhere = pathlib.Path("/nonexistent")
+    server = new_server(NMC_PROVIDER_JOB_STATE_PATH=str(nowhere / "jobs.json"),
+                        NMC_HOST_MAINTENANCE_STATE_PATH=str(nowhere / "maintenance.json"))
+    server._env["NMC_PROVIDER_AWS_CLI_PATH"] = script(home(server) / "aws", "exit 0\n")
+    server._env["NMC_AWS_ALLOWED_SCOPES"] = "123456789012"
+    try:
+        server.start()
+        log = server.log_path.read_text(errors="replace")
+        for name in ("Provider operations", "Host maintenance"):
+            line = f"[WARN] {name} stays closed: The folder {nowhere} is missing or not writable: No such file or directory."
+            assert log.count(line) == 1, log
+        assert request("GET", server.port, JOBS, token=ADMIN_TOKEN)[0] == 503
+    finally:
+        server.stop()
+
+
 def main() -> int:
     if not NMC_SERVER_BIN.exists():
         print(f"[single-start-test] nmc_server binary not found at {NMC_SERVER_BIN}", file=sys.stderr)
@@ -376,6 +439,7 @@ def main() -> int:
     failed = 0
     for test in (
         test_second_start_on_the_same_port,
+        test_second_start_on_another_port,
         test_one_server_per_port,
         test_port_that_does_not_answer,
         test_restart_after_a_stop,
@@ -384,6 +448,9 @@ def main() -> int:
         test_restart_beside_a_command_that_still_runs,
         test_requests_wait_until_the_state_is_loaded,
         test_state_that_cannot_be_loaded_ends_the_start,
+        test_lock_files,
+        test_folder_that_cannot_be_locked,
+        test_closed_without_their_folder,
     ):
         try:
             test()

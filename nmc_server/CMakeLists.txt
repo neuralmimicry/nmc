@@ -233,6 +233,7 @@ set(NMC_SERVER_SOURCES
         src/Core/ProviderCompute.cpp
         src/Core/ProviderComputeJobManager.cpp
         src/Core/ServerStateStore.cpp
+        src/Core/StateFileLock.cpp
         src/Core/TraceyCVEIntel.cpp
         src/Core/TraceyStateStore.cpp
         src/Core/TraceyDiscoveryAuth.cpp
@@ -319,6 +320,7 @@ if (NMC_SERVER_BUILD_TESTS)
             ${CMAKE_SOURCE_DIR}/../tests/unit/host_maintenance_test.cpp
             src/Core/HostMaintenance.cpp
             src/Core/HostMaintenanceAdapters.cpp
+            src/Core/StateFileLock.cpp
     )
     target_link_libraries(nmc_host_maintenance_test PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
     target_compile_definitions(nmc_host_maintenance_test PRIVATE
@@ -346,6 +348,11 @@ if (NMC_SERVER_BUILD_TESTS)
             src/Core/NamedFields.cpp
     )
     target_link_libraries(nmc_named_fields_test PRIVATE nlohmann_json::nlohmann_json)
+    add_executable(nmc_state_file_lock_test
+            ${CMAKE_SOURCE_DIR}/../tests/unit/state_file_lock_test.cpp
+            src/Core/StateFileLock.cpp
+    )
+    target_link_libraries(nmc_state_file_lock_test PRIVATE Threads::Threads)
     add_executable(nmc_deploy_runs_test
             ${CMAKE_SOURCE_DIR}/../tests/unit/deploy_runs_test.cpp
             src/Core/DeployRuns.cpp
@@ -361,6 +368,7 @@ if (NMC_SERVER_BUILD_TESTS)
         target_compile_options(nmc_refused_request_log_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
         target_compile_options(nmc_request_body_summary_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
         target_compile_options(nmc_named_fields_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        target_compile_options(nmc_state_file_lock_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
         target_compile_options(nmc_deploy_runs_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
 endif()

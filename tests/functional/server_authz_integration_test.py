@@ -21,6 +21,7 @@ import os
 import pathlib
 import re
 import shlex
+import shutil
 import socket
 import ssl
 import subprocess
@@ -2915,7 +2916,10 @@ def test_provider_compute_lifecycle(server: NmcServerProcess, backend: MockBacke
                 "completed provider jobs should survive process restarts")
 
     reload_environment = dict(server._provider_environment)
-    reload_environment["NMC_PROVIDER_JOB_STATE_PATH"] = str(state_path)
+    # A copy, because the first server still runs and keeps its own file to itself.
+    reloaded_state_path = state_path.with_name("provider-compute-reloaded.json")
+    shutil.copy2(state_path, reloaded_state_path)
+    reload_environment["NMC_PROVIDER_JOB_STATE_PATH"] = str(reloaded_state_path)
     restarted_server = NmcServerProcess(server._backend_base_url, provider_environment=reload_environment)
     try:
         restarted_server.start()

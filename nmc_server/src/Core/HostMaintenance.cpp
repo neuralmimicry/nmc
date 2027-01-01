@@ -2,6 +2,7 @@
 // Persisted per-host maintenance state machine. See HostMaintenance.h and
 // docs/HOST_MAINTENANCE.md.
 #include "HostMaintenance.h"
+#include "StateFileLock.h"
 
 #include <algorithm>
 #include <cctype>
@@ -753,6 +754,10 @@ std::vector<std::string> Engine::slotHostsLocked() const {
     return hosts;
 }
 
+std::string Engine::markerFile() const {
+    return config_.markerPath.empty() ? config_.statePath + ".marker" : config_.markerPath;
+}
+
 bool Engine::load(std::string& error) {
     std::lock_guard<std::mutex> lock(mutex_);
     stateUnavailable_ = false;
@@ -764,7 +769,12 @@ bool Engine::load(std::string& error) {
         return false;
     };
     if (config_.statePath.empty()) return unavailable("no host maintenance state path is configured");
-    const std::string markerPath = config_.markerPath.empty() ? config_.statePath + ".marker" : config_.markerPath;
+    // Where this process must not write it reads the state without the lock:
+    // open operations still hold their hosts' power actions, and no step runs.
+    const StateFileLocks::Result stateLock = StateFileLocks::ofThisProcess().take(config_.statePath);
+    stateLocked_ = stateLock.held();
+    if (!stateLocked_ && stateLock.outcome != StateFileLocks::Outcome::NotWritable) return unavailable(stateLock.why);
+    const std::string markerPath = markerFile();
 
     // The marker says state was written before, and where. Without it a
     // deleted state file, a wiped directory or a changed state path would
@@ -826,6 +836,28 @@ bool Engine::load(std::string& error) {
     return true;
 }
 
+// The folder can appear or become writable while the server runs. Then the
+// lock is taken before the first write or step, and state that was not read
+// under it is left alone: it belongs to somebody else or is newer.
+bool Engine::lockStateLocked(std::string& error) {
+    if (stateLocked_) return true;
+    const StateFileLocks::Result stateLock = StateFileLocks::ofThisProcess().take(config_.statePath);
+    if (!stateLock.held()) {
+        error = stateLock.why;
+        return false;
+    }
+    for (const std::string& path : {config_.statePath, markerFile()}) {
+        std::error_code ignored;  // whatever cannot be looked at counts as being there
+        if (std::filesystem::symlink_status(path, ignored).type() != std::filesystem::file_type::not_found) {
+            stateUnavailable_ = true;
+            stateError_ = error = path + " appeared or became writable after the start; restart the server to load the state";
+            return false;
+        }
+    }
+    stateLocked_ = true;
+    return true;
+}
+
 bool Engine::persistLocked(std::string& error) {
     // Nothing here may escape as an exception: a throw would leave memory
     // ahead of the disk without stateError_, and the steps would continue.
@@ -842,6 +874,7 @@ bool Engine::writePersistLocked(std::string& error) {
         error = "no host maintenance state path is configured";
         return false;
     }
+    if (!lockStateLocked(error)) return false;
     const auto build = [&] {
         Json records = Json::array();
         for (const auto& [id, record] : records_) {
@@ -903,7 +936,7 @@ bool Engine::writePersistLocked(std::string& error) {
 
 bool Engine::writeMarkerLocked(std::string& error) {
     if (markerPresent_) return true;
-    const std::string markerPath = config_.markerPath.empty() ? config_.statePath + ".marker" : config_.markerPath;
+    const std::string markerPath = markerFile();
     const int fd = ::open(markerPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) {
         if (errno == EEXIST) {
@@ -1629,6 +1662,8 @@ void Engine::tick() {
         for (const auto& [id, record] : records_) {
             if (record.open() && record.state != State::Failed) hosts.push_back(id);
         }
+        std::string error;
+        if (!hosts.empty() && !lockStateLocked(error)) return;
     }
     for (const auto& id : hosts) {
         Record record;

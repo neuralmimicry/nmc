@@ -160,6 +160,9 @@ run "$SERVER_BUILD_DIR/nmc_request_body_summary_test"
 log "verifying which request fields go into the record of a change (unit)"
 run "$SERVER_BUILD_DIR/nmc_named_fields_test"
 
+log "verifying the lock on a state file (unit)"
+run "$SERVER_BUILD_DIR/nmc_state_file_lock_test"
+
 log "running functional test of a second start and of restarts"
 run env NMC_SERVER_BIN="$SERVER_BIN" python3 tests/functional/server_single_start_test.py
 

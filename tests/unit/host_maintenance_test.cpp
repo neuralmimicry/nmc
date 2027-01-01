@@ -5,6 +5,7 @@
 
 #include "../../nmc_server/src/Core/HostMaintenance.h"
 #include "../../nmc_server/src/Core/HostMaintenanceAdapters.h"
+#include "../../nmc_server/src/Core/StateFileLock.h"
 
 #include <algorithm>
 #include <chrono>
@@ -1001,6 +1002,78 @@ void testLostStateIsDetected() {
     }
 }
 
+// The state folder appears while the server runs: the lock comes first then,
+// and the function stays closed without it.
+void testStateFolderThatAppearsLater() {
+    struct LaterFixture : Fixture {
+        LaterFixture() {
+            config.hosts = {makeHost("host-1", "192.0.2.1"), makeHost("host-2", "192.0.2.2")};
+            restart();
+        }
+        /// Restarts the engine with a state folder that need not exist yet.
+        void moveState() {
+            config.statePath = (dir / "later" / "state.json").string();
+            restart();
+        }
+    };
+    {
+        LaterFixture f;
+        f.moveState();
+        check(f.start("host-1", "manual_hold", "change-later-1").status == 503, "nothing starts without the state folder");
+        std::filesystem::create_directory(f.dir / "later");
+        NMC::Server::StateFileLocks other;
+        check(f.start("host-1", "manual_hold", "change-later-2").status == 202
+                  && other.take(f.config.statePath).outcome == NMC::Server::StateFileLocks::Outcome::InUse,
+              "once the folder is there, the lock is taken and maintenance can start");
+    }
+    {
+        LaterFixture f;
+        f.moveState();
+        std::filesystem::create_directory(f.dir / "later");
+        NMC::Server::StateFileLocks other;
+        check(other.take(f.config.statePath).held(), "another server has the lock");
+        const auto refused = f.start("host-1", "manual_hold", "change-later-3");
+        check(refused.status == 503 && refused.body.value("message", std::string{}).find("already in use by pid") != std::string::npos
+                  && !std::filesystem::exists(f.config.statePath),
+              "then nothing starts and nothing is written");
+    }
+    {
+        LaterFixture f;
+        f.start("host-2", "manual_hold", "change-later-4");
+        const std::string state = readFile(f.statePath);
+        f.moveState();
+        std::filesystem::create_directory(f.dir / "later");
+        std::filesystem::copy_file(f.statePath, f.config.statePath);
+        const auto refused = f.start("host-1", "manual_hold", "change-later-5");
+        check(refused.status == 503 && readFile(f.config.statePath) == state,
+              "state that appeared after the start is never overwritten");
+        check(!f.engine->powerActionBlocker("host-2").empty() && f.start("host-1", "manual_hold", "change-later-6").status == 503,
+              "until the restart every host is held, because that state is not loaded");
+    }
+    if (::geteuid() == 0) {
+        std::cout << "skip state that can be read but not written: root may write everywhere\n";
+        return;
+    }
+    {
+        LaterFixture f;
+        f.ports.hostDrainedResult = StepResult::pending("busy");
+        f.start("host-1", "manual_hold", "change-later-7");
+        std::filesystem::create_directory(f.dir / "later");
+        std::filesystem::copy_file(f.statePath, f.dir / "later" / "state.json");
+        ::chmod((f.dir / "later" / "state.json").c_str(), 0600);
+        ::chmod((f.dir / "later").c_str(), 0500);
+        f.moveState();
+        f.ports.calls.clear();
+        f.engine->tick();
+        check(f.ports.calls.empty(), "no step runs on state that cannot be locked");
+        check(!f.engine->powerActionBlocker("host-1").empty(), "but its open operations still hold their hosts");
+        ::chmod((f.dir / "later").c_str(), 0700);
+        f.engine->tick();
+        check(f.ports.calls.empty() && f.engine->list().contains("state_error"),
+              "when it can be written later, it must first be loaded again");
+    }
+}
+
 // Finding 9: the runner never signals a reaped pid, kills what it started on
 // a timeout, and lock-busy is Pending, never a second run.
 void testProcessRunnerAndHostLock() {
@@ -1103,6 +1176,7 @@ int main() {
     testKubernetesCordonIsWriteAhead();
     testOwnerAndStateValidation();
     testLostStateIsDetected();
+    testStateFolderThatAppearsLater();
     testProcessRunnerAndHostLock();
     if (failures) {
         std::cout << failures << " host maintenance check(s) failed\n";

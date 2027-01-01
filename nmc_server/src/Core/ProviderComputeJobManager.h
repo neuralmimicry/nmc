@@ -36,6 +36,9 @@ namespace NMC::Server {
 
         using AuditSink = std::function<void(const std::string&, const std::string&, int64_t, nlohmann::json)>;
 
+        /** Where the jobs are kept, from the environment. */
+        static std::filesystem::path statePathFromEnvironment();
+
         /** Load retained state from the configured persistent path. */
         explicit ProviderComputeJobManager(AuditSink auditSink = {});
         ~ProviderComputeJobManager();

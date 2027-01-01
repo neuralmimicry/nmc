@@ -328,10 +328,15 @@ int main(int argc, char* argv[]) {
             }
         }
         spdlog::info("Starting NMC server initialization");
-        // Phase 3: take the port. Until then nothing has read or changed the
-        // saved state and no thread runs, so a second server that finds the
-        // port taken ends without a trace. From here on the kernel holds new
+        // Phase 3: lock the saved state and take the port. Until then nothing
+        // has read or changed the state and no thread runs, so a second server
+        // ends here without a trace. From the port on the kernel holds new
         // connections; they are answered once everything is ready.
+        std::string whyNot;
+        if (!NMC::Server::APIRoutes::lockStateFiles(whyNot)) {
+            return refuseStart(whyNot);
+        }
+
         httplib::Server svr; // Create an HTTP server instance
 
         // Bounded worker pool, short keep-alive/read timeouts and per-domain
@@ -341,7 +346,6 @@ int main(int argc, char* argv[]) {
         const auto httpTuning = NMC::Server::HttpServerTuning::fromEnvironment(
                 std::thread::hardware_concurrency(), routeBulkheads->totalLimit());
         httpTuning.apply(svr);
-        std::string whyNot;
         if (!httpTuning.takePort(svr, host, port, whyNot)) {
             return refuseStart(whyNot);
         }

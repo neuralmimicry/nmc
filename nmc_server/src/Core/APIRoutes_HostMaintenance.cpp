@@ -83,12 +83,16 @@ void sendEngineResponse(httplib::Response& res, int status, const nlohmann::json
     res.set_content(HostMaintenance::safeDump(body, 2), "application/json");
 }
 
-} // namespace
+struct Settings {
+    HostMaintenance::Config config;
+    HostMaintenance::AdapterConfig adapters;
+    std::string error;  ///< Why the configuration file was rejected.
+};
 
-void APIRoutes::initHostMaintenance() {
+Settings readSettings() {
     using namespace HostMaintenance;
-    Config config;
-    AdapterConfig adapterConfig;
+    Settings settings;
+    Config& config = settings.config;
     config.enabled = lowered(trimmed(envString("NMC_HOST_MAINTENANCE_ENABLED"))) == "true";
     config.statePath = trimmed(envString("NMC_HOST_MAINTENANCE_STATE_PATH"));
     if (config.statePath.empty()) config.statePath = "/var/lib/nmc/host-maintenance-state.json";
@@ -101,27 +105,43 @@ void APIRoutes::initHostMaintenance() {
         Config parsed = config;
         AdapterConfig parsedAdapters;
         if (!readPrivateConfig(configPath, content, error)) {
-            hostMaintenanceConfigError = error;
+            settings.error = error;
         } else {
             const nlohmann::json document = nlohmann::json::parse(content, nullptr, false);
             if (document.is_discarded()) {
-                hostMaintenanceConfigError = configPath + " is not valid JSON";
+                settings.error = configPath + " is not valid JSON";
             } else if (!parseConfig(document, parsed, error) || !parseAdapterConfig(document, parsedAdapters, error)) {
-                hostMaintenanceConfigError = configPath + ": " + error;
+                settings.error = configPath + ": " + error;
             } else {
                 config = std::move(parsed);
-                adapterConfig = std::move(parsedAdapters);
+                settings.adapters = std::move(parsedAdapters);
             }
         }
-        if (!hostMaintenanceConfigError.empty()) {
+        if (!settings.error.empty()) {
             // An invalid policy never runs: no host is maintainable, but any
             // persisted open operation still holds its host's power actions,
             // and an unreadable state holds every device.
-            std::cerr << "[ERROR] Host maintenance configuration rejected: " << hostMaintenanceConfigError << std::endl;
             config.enabled = false;
             config.hosts.clear();
             config.automation.enabled = false;
         }
+    }
+    return settings;
+}
+
+} // namespace
+
+std::filesystem::path APIRoutes::hostMaintenanceStateFile() {
+    return readSettings().config.statePath;
+}
+
+void APIRoutes::initHostMaintenance() {
+    using namespace HostMaintenance;
+    Settings settings = readSettings();
+    Config config = std::move(settings.config);
+    hostMaintenanceConfigError = settings.error;
+    if (!hostMaintenanceConfigError.empty()) {
+        std::cerr << "[ERROR] Host maintenance configuration rejected: " << hostMaintenanceConfigError << std::endl;
     }
 
     EstatePorts::Callbacks callbacks;
@@ -159,7 +179,7 @@ void APIRoutes::initHostMaintenance() {
             std::cerr << "[WARN] Host maintenance event not stored: " << exception.what() << std::endl;
         }
     };
-    hostMaintenancePorts = std::make_unique<EstatePorts>(adapterConfig, std::move(callbacks));
+    hostMaintenancePorts = std::make_unique<EstatePorts>(settings.adapters, std::move(callbacks));
     if (hostMaintenanceConfigError.empty() && !config.hosts.empty()) {
         // The BMC guard matches maintenance hosts to inventory device ids: a
         // host id the inventory does not know would silently go unguarded.

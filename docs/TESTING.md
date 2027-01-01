@@ -128,7 +128,8 @@ This harness starts a real `nmc_server` process, points it at local mock HTTP de
 
 ### 2.3.4 Start, second start and restart
 
-- `tests/functional/server_single_start_test.py` runs real servers. A second start on the same port ends with exit code 1 and leaves the state files byte for byte as they were, cancels no provider job and takes no step of the host maintenance. A restart after a stop, after a kill, after an earlier version and beside a provider command that still runs works at the first attempt. Requests wait until the state is loaded, and a state that cannot be loaded ends the start.
+- `tests/unit/state_file_lock_test.cpp` (CMake target `nmc_state_file_lock_test`) checks the lock on a state file: one owner, a lock file that was left over, a folder that is missing or not writable, a file system without locks, and that child processes do not inherit the lock.
+- `tests/functional/server_single_start_test.py` runs real servers. A second start with the same settings, on the same port or another one, ends with exit code 1 and leaves the state files byte for byte as they were, cancels no provider job and takes no step of the host maintenance. A restart after a stop, after a kill, after an earlier version and beside a provider command that still runs works at the first attempt. Requests wait until the state is loaded, and a state that cannot be loaded ends the start.
 
 ### 2.4 Continuum dashboard browser safety tests
 
