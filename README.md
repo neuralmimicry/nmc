@@ -32,8 +32,8 @@ Within the wider NeuralMimicry estate, Continuum is the `release` and `operate` 
 |---|---|---|
 | Connectivity | `connection`, `server`, `version` | Local connection profiles live in `~/.nmc/config.json`; selected commands also support a server-side connection registry via `--server`. |
 | Core resources | `bucket`, `ssh`, `vm`, `model` | CRUD-style resource endpoints exposed through the CLI and HTTP API. Several of these server-side resources are currently in-memory and non-persistent. |
-| Kubernetes | `k8s` | Cluster create/get/get-config/list/list-locations/health/resume/suspend, bounded Deployment status/logs (including explicitly selected init containers), gated image rollout and typed OctoBot runtime-policy reconciliation through the authenticated server API. |
-| Virtual clusters | `vcluster` | Create/delete/get/get-config/list plus pause/resume/backup/restore/upgrade/config-get/config-update/metrics/health/resources. Advanced create configuration exists on the server API via a `config` JSON payload; the CLI create command currently exposes `name` and optional `namespace`. |
+| Kubernetes | `k8s` | Cluster create/get/get-config/list/list-locations/health, bounded Deployment status/logs (including explicitly selected init containers), gated image rollout and typed OctoBot runtime-policy reconciliation through the authenticated server API. |
+| Virtual clusters | `vcluster` | Create/delete/get/get-config/list plus backup/restore/config-get/config-update/metrics/health/resources. Pause, resume and upgrade are not supported yet: the server answers with an error and changes nothing. The same holds for `k8s suspend` and `k8s resume`. Advanced create configuration exists on the server API via a `config` JSON payload; the CLI create command currently exposes `name` and optional `namespace`. |
 | Provider portals | `openshift`, `openstack`, `proxmox` | Capacity listing, cluster listing, cluster request, and polling status workflows against external portal APIs. |
 | Tracey | `tracey` | Heartbeat ingestion, fleet inventory, analytics, the adaptive plan/ramp/optimise/repeat loop, operator-selectable placement policies, CVE status, compromise assessment, per-agent assessment plan/report flows, rack views, agent telemetry, control, deep-dive diagnostics, debounced snapshot persistence, and optional PostgreSQL history storage. |
 | Node onboarding | `node recruit` | API mode through `POST /node/recruit` or direct SSH/SCP execution from the CLI host, with optional post-recruit Ansible auto-configuration. |
@@ -131,7 +131,7 @@ Global output formats currently implemented are:
 ./nmc_client/build/nmc vcluster create demo-uat --config-file ./vcluster-config.json
 ./nmc_client/build/nmc vcluster health demo
 ./nmc_client/build/nmc vcluster config-get demo
-./nmc_client/build/nmc vcluster upgrade demo --version 0.20.0
+./nmc_client/build/nmc vcluster backup demo --name demo-backup
 ```
 
 `vcluster-config.json` is a JSON object containing the advanced server-side vcluster configuration, such as placement, HA, ingress, security/RBAC, sync, monitoring, or Tracey metadata. The CLI validates the file locally, limits it to 1 MiB, and sends it as the nested `config` field without printing its contents.

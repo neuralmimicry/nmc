@@ -74,7 +74,7 @@ Public routes:
 1. `nmc k8s *` commands call `/k8s/*` routes.
 2. `K8sHandlers` reads cluster state through the Kubernetes C client.
 3. `k8s health` maps to `/k8s/healthz`.
-4. `k8s suspend` and `k8s resume` drive server-side lifecycle operations.
+4. `k8s suspend` and `k8s resume` are not supported yet: the routes answer with 501 and change nothing.
 5. `k8s get-config` retrieves kubeconfig material for a cluster.
 6. The read-only recovery preflight inspects one explicitly scoped Deployment and its Pods and Nodes; `POST /k8s/deployment/restart` remains unavailable unless `NMC_RECOVERY_ENABLED=true` is explicitly configured, the request matches `NMC_K8S_CLUSTER_ID`, and every other live safety gate passes. The switch defaults off.
 
@@ -83,7 +83,7 @@ Public routes:
 Basic CLI workflow:
 1. `vcluster create` sends `name` and optional `namespace`; `--config-file PATH` additionally sends an advanced JSON object as the nested `config` payload (maximum 1 MiB).
 2. `vcluster list/get/get-config` inspect the created virtual cluster.
-3. Lifecycle commands (`pause`, `resume`, `backup`, `restore`, `upgrade`) operate over dedicated `/vcluster/*` routes.
+3. The lifecycle commands `backup` and `restore` use dedicated `/vcluster/*` routes. `pause`, `resume` and `upgrade` are not supported yet: their routes answer with 501 and change nothing.
 4. Monitoring/config commands (`config-get`, `config-update`, `metrics`, `health`, `resources`) query or update vcluster metadata.
 
 Server-side advanced workflow:
@@ -96,7 +96,7 @@ Server-side advanced workflow:
    - a Service
    - an optional Ingress
    - an optional PodDisruptionBudget
-4. `backup` writes the stored config into a `ConfigMap` in `vcluster-backups`.
+4. `backup` writes the stored config into a `ConfigMap` in `vcluster-backups`. It reports success only when Kubernetes returned the stored object.
 5. `restore` recreates a vcluster from that saved config.
 6. `config-update` replaces stored config metadata but does not fully hot-apply the change set to a running vcluster.
 

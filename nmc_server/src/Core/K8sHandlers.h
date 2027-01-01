@@ -230,13 +230,31 @@ namespace NMC {
                 nlohmann::json body;
                 bool hasJsonBody{false};
                 bool ok() const { return status >= 200 && status < 300; }
+                /// True when Kubernetes accepted the call and answered with
+                /// this object. Use it where the object itself is the proof.
+                bool returned(const std::string& kind, const std::string& name) const;
+                /// The error for the caller, as in "X was not deleted: Kubernetes
+                /// refused it with status 403 (Forbidden)." Without a refusal
+                /// (no answer, or an unexpected one) it says that the outcome is
+                /// not known. It never repeats Kubernetes' free text.
+                std::string failure(const std::string& subject, const std::string& participle) const;
+                /// The status for the caller: the one from Kubernetes for a
+                /// refusal, but 502 for no answer, for an unexpected one and
+                /// for a 401, which concerns this server's own access.
+                int errorStatus() const;
             };
             /// Runs @p call with a fresh generic client and frees both the
-            /// client and the returned string on every path.
+            /// client and the returned string on every path. Every call that
+            /// creates, changes or deletes something goes through here; see
+            /// tests/contracts/kubernetes_write_calls_contract_test.py.
             K8sCallResult callGeneric(const std::string& group,
                                       const std::string& version,
                                       const std::string& plural,
                                       const std::function<char*(genericClient_t*)>& call);
+            /// Drops the last answer of the shared client. After a 401 the
+            /// client keeps the body and would put it in front of the next
+            /// answer; without an answer it keeps the status of the call before.
+            void clearLastAnswer();
             /// A vcluster found by locateVCluster.
             struct LocatedVCluster {
                 std::string namespaceName;

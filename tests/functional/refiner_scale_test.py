@@ -196,14 +196,14 @@ def test_answer_comes_from_kubernetes(kubernetes: Kubernetes, server: Server) ->
         return code, {"kind": "Status", "metadata": {}, "message": RAW_DETAIL, "reason": reason, "code": code}
 
     for answer, code, text in (
-        (status(403, "Forbidden"), 403, "refused the change with status 403 (Forbidden)"),
-        (status(409, "Conflict"), 409, "refused the change with status 409 (Conflict)"),
-        (status(422, RAW_DETAIL), 422, "refused the change with status 422;"),
-        ((500, None), 500, "refused the change with status 500;"),
+        (status(403, "Forbidden"), 403, "was not scaled: Kubernetes refused it with status 403 (Forbidden)."),
+        (status(409, "Conflict"), 409, "was not scaled: Kubernetes refused it with status 409 (Conflict)."),
+        (status(422, RAW_DETAIL), 422, "was not scaled: Kubernetes refused it with status 422."),
+        ((500, None), 500, "was not scaled: Kubernetes refused it with status 500."),
         # Not the caller's own sign-in: a client must not take it for that.
-        (status(401, "Unauthorized"), 502, "refused the change with status 401"),
-        (status(200, "Success"), 502, "status 200 but returned no Deployment"),
-        ((200, deployment("refiner", "other")), 502, "status 200 but returned no Deployment"),
+        (status(401, "Unauthorized"), 502, "was not scaled: Kubernetes refused it with status 401"),
+        (status(200, "Success"), 502, "not known whether Refiner's deployment was scaled"),
+        ((200, deployment("refiner", "other")), 502, "status 200 but not with the expected object"),
     ):
         kubernetes.reset()
         kubernetes.change_answer = answer
