@@ -118,7 +118,10 @@ namespace NMC {
             void handleSuspendK8sCluster(const httplib::Request& req, httplib::Response& res);
             void handleGetRefinerStatus(const httplib::Request& req, httplib::Response& res);
             void handleGetWorkloadLogs(const httplib::Request& req, httplib::Response& res);
-            void handleScaleRefiner(const httplib::Request& req, httplib::Response& res);
+            // Calls onAccepted with the target and the numbers before and after
+            // once Kubernetes has accepted the change.
+            void handleScaleRefiner(const httplib::Request& req, httplib::Response& res,
+                                    const std::function<void(const nlohmann::json&)>& onAccepted);
             void handleConfigureOctoBot(const httplib::Request& req, httplib::Response& res);
             void handleConfigureAarnnFpvStorage(const httplib::Request& req, httplib::Response& res);
 
@@ -201,6 +204,11 @@ namespace NMC {
             bool imageRolloutEnabled{false};
             // OctoBot runtime policy changes have their own opt-in gate and workload label.
             bool octobotConfigurationEnabled{false};
+            // The one Deployment that the Refiner scale route may change, and
+            // the highest number of copies it accepts.
+            std::string refinerNamespace{"refiner"};
+            std::string refinerDeployment{"refiner"};
+            int refinerMaxReplicas{1};
             // The legacy direct-URL fallback intentionally lacks kubeconfig
             // credentials and must never be used for recovery writes.
             bool recoveryClientReady{false};

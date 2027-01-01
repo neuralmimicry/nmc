@@ -397,7 +397,7 @@ namespace NMC::Server {
         });
     }
 
-    std::string APIRoutes::githubActionsActor(const httplib::Request& req) const {
+    std::string APIRoutes::requestActor(const httplib::Request& req) const {
         auto cleanActor = [](std::string actor) {
             if (actor.size() > 160) actor.resize(160);
             for (char& character : actor) {
@@ -481,7 +481,7 @@ namespace NMC::Server {
         Json record = {{"task_id", taskId}, {"workspace_id", workspaceId}, {"source_sha", sourceSha},
                        {"source_tree", sourceTree}, {"workflow_id", workflow},
                        {"state", "dispatching"}, {"request_id", req.get_header_value("X-Request-ID")},
-                       {"actor", githubActionsActor(req)}, {"created_epoch_ms", nowEpochMs()},
+                       {"actor", requestActor(req)}, {"created_epoch_ms", nowEpochMs()},
                        {"updated_epoch_ms", nowEpochMs()}};
         record[imageBuild ? "package_version" : "task_kind"] = imageBuild ? packageVersion : taskKind;
         {

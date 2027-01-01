@@ -393,7 +393,7 @@ namespace NMC::Server {
         void handleGitHubActionsRun(const httplib::Request& req, httplib::Response& res);
         void handleGitHubActionsCancel(const httplib::Request& req, httplib::Response& res);
         void handleGitHubActionsResult(const httplib::Request& req, httplib::Response& res);
-        std::string githubActionsActor(const httplib::Request& req) const;
+        std::string requestActor(const httplib::Request& req) const;
         void handleAuthLogin(const httplib::Request& req, httplib::Response& res);
         void handleAuthSession(const httplib::Request& req, httplib::Response& res);
 
@@ -569,6 +569,8 @@ namespace NMC::Server {
                                     const std::string& action,
                                     int64_t tsMs,
                                     nlohmann::json payload);
+        void recordRefinerScale(const std::string& actor, const std::string& requestId,
+                                const nlohmann::json& change);
         nlohmann::json buildTraceyStateSnapshotLocked(int64_t nowMs) const;
         void restoreTraceyStateSnapshotLocked(const nlohmann::json& snapshot);
         void scheduleTraceyStateSnapshotLocked(int64_t nowMs);

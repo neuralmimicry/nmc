@@ -230,6 +230,8 @@ When `--auto-configure` is enabled:
 
 `refiner status --server` and `refiner scale --server` call dedicated `/k8s/refiner/*` routes instead of running local `kubectl`.
 
+The server scales only the configured Deployment, up to a configured number of replicas (`NMC_REFINER_NAMESPACE`, `NMC_REFINER_DEPLOYMENT` and `NMC_REFINER_MAX_REPLICAS`, see the [README](../README.md#authentication-and-configuration-notes)). By default that is one replica, because Refiner's jobs and file stores expect a single process. The answer reports the number of replicas that Kubernetes returned, and a change that Kubernetes refuses is an error. Each accepted change writes one `[refiner-scale]` line with the account, the target, and the numbers before and after to the server's log, and the same record to the server's event store if PostgreSQL is configured.
+
 These routes are intentionally operational. They belong in Continuum because they manipulate deployed runtime state rather than deciding what code change should be made.
 
 ### 8.3 Continuum workload log reads

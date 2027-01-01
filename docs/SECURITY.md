@@ -273,6 +273,8 @@ These controls are still required in deployment:
 - `KUBECONFIG` or `NMC_KUBECONFIG`
 - `NMC_K8S_API_URL`
 - `NMC_K8S_REQUEST_TIMEOUT_SECONDS`: deadline for all Kubernetes calls one handler makes on the shared client (default 20)
+- `NMC_REFINER_NAMESPACE`, `NMC_REFINER_DEPLOYMENT`: the one Deployment that `POST /k8s/refiner/scale` may change (default `refiner` in `refiner`; blank means the default)
+- `NMC_REFINER_MAX_REPLICAS`: highest number of replicas that route accepts (default 1; the server does not start with a value that is not a whole number of at least 1)
 - `NMC_OSHIFT_API_URL`
 - `NMC_OPENSTACK_API_URL`
 - `NMC_PROXMOX_API_URL`

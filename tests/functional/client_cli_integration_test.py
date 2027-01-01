@@ -361,6 +361,14 @@ class MockServer:
             )
             return
 
+        if handler.command == "POST" and path_only == "/k8s/refiner/scale":
+            self._send_json(
+                handler,
+                400,
+                {"success": False, "message": "The limit for Refiner replicas is 1 (example).", "data": {}},
+            )
+            return
+
         if handler.command == "POST" and path_only == "/k8s/deployment/image-rollout":
             try:
                 payload = json.loads(body) if body else {}
@@ -1222,6 +1230,22 @@ def test_k8s_image_rollout_uses_exact_digest_and_compare_and_swap_request(server
             "request_id": "octobot-image-rollout-0001", "change_id": "OCTOBOT-ROLLOUT-0001",
         },
         "image rollout must preserve the complete, scoped compare-and-swap intent",
+    )
+
+
+def test_refiner_scale_shows_the_reason_of_the_server(server: MockServer, home_dir: pathlib.Path) -> None:
+    server.clear_records()
+    result = run_nmc(["refiner", "scale", "--replicas", "2", "--server"], home_dir)
+    assert_failure(result, "refiner scale above the limit")
+    assert_true(
+        "The limit for Refiner replicas is 1 (example)." in result.stdout + result.stderr,
+        f"the client must show the server's reason\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+    )
+    records = server.records()
+    assert_true(
+        [(r.method, r.path, json.loads(r.body)) for r in records]
+        == [("POST", "/k8s/refiner/scale", {"namespace": "refiner", "deployment": "refiner", "replicas": 2})],
+        f"refiner scale sent something else: {records}",
     )
 
 
@@ -2370,6 +2394,7 @@ def main() -> int:
             test_k8s_statefulset_status_uses_continuum_read_route(server, home_dir)
             test_k8s_image_rollout_uses_exact_digest_and_compare_and_swap_request(server, home_dir)
             test_k8s_configure_octobot_serializes_explicit_policy(server, home_dir)
+            test_refiner_scale_shows_the_reason_of_the_server(server, home_dir)
             test_k8s_configure_aarnn_fpv_uses_only_the_typed_storage_operation(server, home_dir)
             test_k8s_configure_octobot_rejects_implicit_or_invalid_policy_before_network(server, home_dir)
             test_k8s_image_rollout_rejects_mutable_tag_before_network(server, home_dir)

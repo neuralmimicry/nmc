@@ -214,7 +214,7 @@ returned as null. It does not require mutation-capable AARNN access.
 
 ./nmc_client/build/nmc refiner deploy --manifest ./refiner-k8s.yaml --namespace refiner
 ./nmc_client/build/nmc refiner status --namespace refiner
-./nmc_client/build/nmc refiner scale --replicas 3 --namespace refiner
+./nmc_client/build/nmc refiner scale --replicas 1 --namespace refiner --server
 ./nmc_client/build/nmc k8s logs --namespace octobot --deployment octobot --since-seconds 1200 --tail-lines 1000
 ./nmc_client/build/nmc k8s logs --namespace octobot --deployment octobot --container bootstrap-gail-authority --init-container --previous
 ```
@@ -252,6 +252,9 @@ The lightweight unauthenticated liveness route is `GET /health`.
 - Current server-side service gates are:
   - `continuum:observe` for read-only Continuum routes
   - `continuum:control` for every mutating Continuum route. This covers `/connections*`, `/node/recruit` and `/k8s/refiner/scale`, and since G5 also VM, Kubernetes cluster, bucket and SSH-key create/delete/lifecycle, `/model/upload`, the OpenShift/OpenStack/Proxmox cluster requests and `GET /k8s/get-config/` (a kubeconfig). Before G5 these needed only `continuum:use`.
+  - `POST /k8s/refiner/scale` changes one configured Deployment and no other. A request may leave out `namespace` and `deployment`; any other name is refused with 403. The settings are read at the start:
+    - `NMC_REFINER_NAMESPACE` and `NMC_REFINER_DEPLOYMENT` (both `refiner` by default). A blank value means the default.
+    - `NMC_REFINER_MAX_REPLICAS` (default `1`) is the highest number of replicas the route accepts; `0` stops Refiner. Raise it only for a Refiner that can run as several processes: its jobs and file stores expect one. The server does not start with a value that is not a whole number of at least 1.
   - `NMC_AUTHZ_TIGHTENED_ROUTES=warn` is the G5 rollout phase. A caller holding only a raised route's old level is let through, and the server logs a `[WARN] authz:` line naming the user and route. The default, `enforce`, refuses them with 403.
   - `continuum:control` for `POST /hosts/maintenance/{start,abort,resume}`. The reads `GET /hosts/maintenance` and `/hosts/maintenance/status` need `continuum:observe`; see [docs/HOST_MAINTENANCE.md](docs/HOST_MAINTENANCE.md).
   - `tracey:observe` for Tracey read routes, `tracey:use` for heartbeat and assessment report ingest, and `tracey:control` for other Tracey mutations

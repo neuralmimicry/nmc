@@ -1,8 +1,10 @@
 // src/Core/K8sHandlers.cpp
 #include "K8sHandlers.h"
+#include "KubernetesMergePatch.h"
 #include "Utils.h" // For Utils::generateUniqueId
 #include <algorithm> // Not as much needed now, but keeping for general utility
 #include <cctype>
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
@@ -11,6 +13,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string> // Required for std::to_string
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -108,6 +111,15 @@ namespace {
         return 1;
     }
 
+    // After a 401 the client keeps the body and would put it in front of the
+    // next answer. Without an answer it keeps the status of the call before.
+    void clearLastAnswer(apiClient_t* client) {
+        free(client->dataReceived);
+        client->dataReceived = nullptr;
+        client->dataReceivedLen = 0;
+        client->response_code = 0;
+    }
+
     std::optional<std::string> readBoundedWorkloadLog(apiClient_t* client,
                                                        const std::string& podName,
                                                        const std::string& namespaceName,
@@ -194,6 +206,32 @@ namespace {
         }
         const auto end = value.find_last_not_of(" \t\r\n");
         return value.substr(start, end - start + 1);
+    }
+
+    // An unset or blank name means the default, never "any name".
+    std::string nameFromEnvironment(const char* variable, const std::string& defaultName) {
+        const char* value = std::getenv(variable);
+        const std::string name = value ? trimCopy(value) : "";
+        return name.empty() ? defaultName : name;
+    }
+
+    // A limit that cannot be read must not turn into another limit without
+    // notice, so a bad value ends the start of the server.
+    int refinerMaxReplicasFromEnvironment(int defaultLimit) {
+        const char* value = std::getenv("NMC_REFINER_MAX_REPLICAS");
+        if (value == nullptr) {
+            return defaultLimit;
+        }
+        const std::string text = trimCopy(value);
+        int limit = 0;
+        const auto parsed = std::from_chars(text.data(), text.data() + text.size(), limit);
+        if (parsed.ec != std::errc() || parsed.ptr != text.data() + text.size() || limit < 1) {
+            const std::string message =
+                "NMC_REFINER_MAX_REPLICAS must be a whole number of at least 1, but it is '" + text + "'.";
+            std::cerr << "Error: " << message << std::endl;
+            throw std::invalid_argument(message);
+        }
+        return limit;
     }
 
     std::string toLowerCopy(std::string value) {
@@ -626,6 +664,39 @@ namespace {
         return deploymentJson;
     }
 
+    bool isDeploymentNamed(
+            const nlohmann::json& deployment,
+            const std::string& namespaceName,
+            const std::string& deploymentName
+    ) {
+        if (!deployment.is_object() || !deployment.contains("metadata") || !deployment["metadata"].is_object()) {
+            return false;
+        }
+        const auto& metadata = deployment["metadata"];
+        return metadata.value("namespace", "") == namespaceName && metadata.value("name", "") == deploymentName;
+    }
+
+    // Kubernetes names the cause of a refusal in one word, for example
+    // "Forbidden". Its free text stays out of the answer.
+    std::string kubernetesRefusalReason(const char* body) {
+        const auto status = nlohmann::json::parse(body ? body : "", nullptr, false);
+        if (!status.is_object() || !status.contains("reason") || !status["reason"].is_string()) {
+            return "";
+        }
+        const std::string reason = status["reason"].get<std::string>();
+        const bool oneWord = !reason.empty() && reason.size() <= 64
+                && std::all_of(reason.begin(), reason.end(), [](unsigned char ch) { return std::isalpha(ch) != 0; });
+        return oneWord ? reason : "";
+    }
+
+    std::optional<std::int64_t> wantedReplicas(const nlohmann::json& deployment) {
+        if (!deployment.contains("spec") || !deployment["spec"].is_object()
+                || !deployment["spec"].contains("replicas") || !deployment["spec"]["replicas"].is_number_integer()) {
+            return std::nullopt;
+        }
+        return deployment["spec"]["replicas"].get<std::int64_t>();
+    }
+
     nlohmann::json refinerDeploymentSummary(
             const nlohmann::json& deploymentJson,
             const std::string& fallbackNamespace,
@@ -780,6 +851,9 @@ namespace NMC {
                     << std::endl;
               }
             }
+            refinerNamespace = nameFromEnvironment("NMC_REFINER_NAMESPACE", refinerNamespace);
+            refinerDeployment = nameFromEnvironment("NMC_REFINER_DEPLOYMENT", refinerDeployment);
+            refinerMaxReplicas = refinerMaxReplicasFromEnvironment(refinerMaxReplicas);
             // Initialize Kubernetes C client
             int rc = 0;
             if (!kubeconfig_path.empty()) {
@@ -2647,7 +2721,11 @@ users:
             }
         }
 
-        void K8sHandlers::handleScaleRefiner(const httplib::Request& req, httplib::Response& res) {
+        void K8sHandlers::handleScaleRefiner(
+                const httplib::Request& req,
+                httplib::Response& res,
+                const std::function<void(const nlohmann::json&)>& onAccepted
+        ) {
             KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
             try {
                 auto jsonBody = nlohmann::json::parse(req.body);
@@ -2655,20 +2733,25 @@ users:
                     return sendErrorResponse(res, 400, "Invalid JSON body. Expected an object.");
                 }
 
-                std::string namespaceName = trimCopy(jsonBody.value("namespace", "refiner"));
-                std::string deploymentName = trimCopy(jsonBody.value("deployment", "refiner"));
-                if (namespaceName.empty()) {
-                    namespaceName = "refiner";
-                }
-                if (deploymentName.empty()) {
-                    deploymentName = "refiner";
+                // A missing or blank name means the configured one. Any other
+                // name is refused before the Kubernetes API is asked.
+                const std::string requestedNamespace = trimCopy(jsonBody.value("namespace", refinerNamespace));
+                const std::string requestedDeployment = trimCopy(jsonBody.value("deployment", refinerDeployment));
+                if ((!requestedNamespace.empty() && requestedNamespace != refinerNamespace)
+                        || (!requestedDeployment.empty() && requestedDeployment != refinerDeployment)) {
+                    return sendErrorResponse(
+                            res,
+                            403,
+                            "This route scales only deployment '" + refinerDeployment
+                                    + "' in namespace '" + refinerNamespace + "'."
+                    );
                 }
 
-                int replicas = -1;
+                std::int64_t replicas = -1;
                 if (jsonBody.contains("replicas")) {
                     const auto& replicasNode = jsonBody["replicas"];
                     if (replicasNode.is_number_integer()) {
-                        replicas = replicasNode.get<int>();
+                        replicas = replicasNode.get<std::int64_t>();
                     } else if (replicasNode.is_string()) {
                         try {
                             replicas = std::stoi(trimCopy(replicasNode.get<std::string>()));
@@ -2677,8 +2760,17 @@ users:
                         }
                     }
                 }
-                if (replicas < 0 || replicas > 100) {
-                    return sendErrorResponse(res, 400, "replicas must be an integer in range 0-100.");
+                if (replicas < 0) {
+                    return sendErrorResponse(res, 400, "replicas must be a whole number of at least 0.");
+                }
+                if (replicas > refinerMaxReplicas) {
+                    return sendErrorResponse(
+                            res,
+                            400,
+                            "The limit for Refiner replicas is " + std::to_string(refinerMaxReplicas)
+                                    + " (NMC_REFINER_MAX_REPLICAS); Refiner's jobs and file stores"
+                                      " expect a single process."
+                    );
                 }
 
                 genericClient_t* deploymentClient = getGenericClient("apps", "v1", "deployments");
@@ -2686,63 +2778,87 @@ users:
                     return sendErrorResponse(res, 500, "Failed to create deployment client.");
                 }
 
-                auto deploymentJson = resolveRefinerDeployment(deploymentClient, namespaceName, deploymentName);
-                if (!deploymentJson || !deploymentJson->is_object()) {
+                // The status route shares this lookup, which may answer with a
+                // Deployment of another name. Only the configured one is changed.
+                clearLastAnswer(apiClient);
+                const auto deploymentJson =
+                        resolveRefinerDeployment(deploymentClient, refinerNamespace, refinerDeployment);
+                if (!deploymentJson || !isDeploymentNamed(*deploymentJson, refinerNamespace, refinerDeployment)) {
                     genericClient_free(deploymentClient);
                     return sendErrorResponse(
                             res,
                             404,
-                            "Refiner deployment '" + deploymentName + "' not found in namespace '" + namespaceName + "'."
+                            "Refiner deployment '" + refinerDeployment + "' not found in namespace '"
+                                    + refinerNamespace + "'."
                     );
-                }
-
-                if (deploymentJson->contains("metadata") && (*deploymentJson)["metadata"].is_object()) {
-                    const auto& metadata = (*deploymentJson)["metadata"];
-                    namespaceName = metadata.value("namespace", namespaceName);
-                    deploymentName = metadata.value("name", deploymentName);
                 }
 
                 nlohmann::json patchBody = {
                         {"spec", {{"replicas", replicas}}}
                 };
-                char* patchedRaw = Generic_patchNamespacedResource(
-                        deploymentClient,
-                        (char*)namespaceName.c_str(),
-                        (char*)deploymentName.c_str(),
-                        (char*)patchBody.dump().c_str(),
-                        NULL,
-                        NULL,
-                        NULL,
-                        NULL,
-                        NULL
+                clearLastAnswer(apiClient);
+                const std::unique_ptr<char, decltype(&free)> patchedRaw(
+                        mergePatchNamespacedResource(
+                                deploymentClient,
+                                refinerNamespace.c_str(),
+                                refinerDeployment.c_str(),
+                                patchBody.dump().c_str()
+                        ),
+                        &free
                 );
+                const int patchStatus = apiClient->response_code;
+                clearLastAnswer(apiClient);
                 genericClient_free(deploymentClient);
 
-                if (!patchedRaw) {
-                    if (apiClient && apiClient->response_code == 404) {
-                        return sendErrorResponse(
-                                res,
-                                404,
-                                "Refiner deployment '" + deploymentName + "' not found in namespace '" + namespaceName + "'."
-                        );
-                    }
-                    const int statusCode = (apiClient && apiClient->response_code >= 400) ? apiClient->response_code : 500;
-                    return sendErrorResponse(res, statusCode, "Failed to scale Refiner deployment.");
+                // The client also returns a body when Kubernetes refuses the
+                // change, so only the status tells whether it was accepted.
+                if (patchStatus == 0) {
+                    return sendErrorResponse(
+                            res,
+                            502,
+                            "Kubernetes gave no answer, so it is unknown whether the Refiner deployment was scaled."
+                    );
+                }
+                if (patchStatus < 200 || patchStatus >= 300) {
+                    const std::string reason = kubernetesRefusalReason(patchedRaw.get());
+                    // A 401 concerns this server's own access to Kubernetes, not the caller's.
+                    return sendErrorResponse(
+                            res,
+                            patchStatus >= 400 && patchStatus != 401 ? patchStatus : 502,
+                            "Kubernetes refused the change with status " + std::to_string(patchStatus)
+                                    + (reason.empty() ? "" : " (" + reason + ")")
+                                    + "; the Refiner deployment was not scaled."
+                    );
                 }
 
-                nlohmann::json patchedJson;
-                try {
-                    patchedJson = nlohmann::json::parse(patchedRaw);
-                } catch (const std::exception&) {
-                    free(patchedRaw);
-                    return sendErrorResponse(res, 500, "Failed to parse scaled deployment response.");
+                const auto patchedJson =
+                        nlohmann::json::parse(patchedRaw ? patchedRaw.get() : "", nullptr, false);
+                const auto acceptedReplicas = isDeploymentNamed(patchedJson, refinerNamespace, refinerDeployment)
+                        ? wantedReplicas(patchedJson)
+                        : std::nullopt;
+                if (!acceptedReplicas) {
+                    return sendErrorResponse(
+                            res,
+                            502,
+                            "Kubernetes answered with status " + std::to_string(patchStatus)
+                                    + " but returned no Deployment; check how many Refiner replicas are set."
+                    );
                 }
-                free(patchedRaw);
+
+                if (onAccepted) {
+                    const auto replicasBefore = wantedReplicas(*deploymentJson);
+                    onAccepted({
+                            {"namespace", refinerNamespace},
+                            {"deployment", refinerDeployment},
+                            {"replicas_before", replicasBefore ? nlohmann::json(*replicasBefore) : nlohmann::json()},
+                            {"replicas_after", *acceptedReplicas}
+                    });
+                }
 
                 Models::CloudResponse apiResponse;
                 apiResponse.success = true;
                 apiResponse.message = "Refiner deployment scaled successfully.";
-                apiResponse.data = refinerDeploymentSummary(patchedJson, namespaceName, deploymentName);
+                apiResponse.data = refinerDeploymentSummary(patchedJson, refinerNamespace, refinerDeployment);
                 sendJsonResponse(res, apiResponse);
             } catch (const nlohmann::json::parse_error& e) {
                 sendErrorResponse(res, 400, "Invalid JSON body: " + std::string(e.what()));

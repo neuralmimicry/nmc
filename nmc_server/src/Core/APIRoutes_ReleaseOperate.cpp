@@ -4,7 +4,36 @@
 #include "APIRoutes.h"
 #include "K8sHandlers.h"
 
+#include <chrono>
+#include <iostream>
+#include <string>
+
 namespace NMC::Server {
+
+    void APIRoutes::recordRefinerScale(const std::string& actor, const std::string& requestId,
+                                       const nlohmann::json& change) {
+        // Kubernetes has made the change already, so a failure here is only logged.
+        try {
+            nlohmann::json event = change;
+            event["actor"] = actor;
+            if (!requestId.empty() && requestId.size() <= 64) {
+                event["request_id"] = requestId;
+            }
+            // Both the log and the store get valid UTF-8 on one line.
+            const std::string line = event.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+            std::cout << "[refiner-scale] " << line << std::endl;
+            recordServerStateEvent(
+                    "refiner_deployment",
+                    change.value("namespace", std::string{}) + "/" + change.value("deployment", std::string{}),
+                    "scaled",
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch()).count(),
+                    nlohmann::json::parse(line)
+            );
+        } catch (const std::exception& error) {
+            std::cerr << "[WARN] Refiner scale event not recorded: " << error.what() << std::endl;
+        }
+    }
 
     void APIRoutes::registerReleaseOperateRoutes(httplib::Server& svr, const APIRoutes::RouteGuard& guard) {
         svr.Get("/providers/compute", [this, guard](const httplib::Request& req, httplib::Response& res) {
@@ -62,7 +91,10 @@ namespace NMC::Server {
         });
         svr.Post("/k8s/refiner/scale", [this, guard](const httplib::Request& req, httplib::Response& res) {
             if (!guard(req, res)) return;
-            k8sHandlers->handleScaleRefiner(req, res);
+            const std::string actor = requestActor(req);
+            k8sHandlers->handleScaleRefiner(req, res, [&](const nlohmann::json& change) {
+                recordRefinerScale(actor, res.get_header_value("X-Request-ID"), change);
+            });
         });
 
         svr.Post("/vm/create", [this, guard](const httplib::Request& req, httplib::Response& res) {

@@ -154,6 +154,9 @@ run "$SERVER_BUILD_DIR/nmc_route_access_test"
 log "running functional server authorisation integration test"
 run env NMC_SERVER_BIN="$SERVER_BIN" python3 tests/functional/server_authz_integration_test.py
 
+log "running Refiner scale route functional test"
+run env NMC_SERVER_BIN="$SERVER_BIN" python3 tests/functional/refiner_scale_test.py
+
 log "running Tracey discovery trust functional test"
 run env NMC_SERVER_BIN="$SERVER_BIN" python3 tests/functional/tracey_discovery_security_test.py
 run env NMC_SERVER_BIN="$SERVER_BIN" python3 tests/functional/tracey_peer_hint_liveness_test.py
