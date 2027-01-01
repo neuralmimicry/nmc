@@ -78,6 +78,15 @@ namespace NMC {
         class K8sHandlers {
         public:
             /**
+             * @brief Throws std::invalid_argument for a setting that must end
+             * the start of the server.
+             *
+             * main() calls this before it starts anything, so that a refused
+             * start has no threads to stop and writes no state.
+             */
+            static void checkSettings();
+
+            /**
              * @brief Constructor for K8sHandlers.
              *
              * Initializes the K8sHandlers with Kubernetes API client configuration,

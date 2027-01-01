@@ -751,6 +751,10 @@ namespace NMC {
             return scope != nullptr && std::chrono::steady_clock::now() >= scope->deadline_ ? 1 : 0;
         }
 
+        void K8sHandlers::checkSettings() {
+            refinerMaxReplicasFromEnvironment(1);
+        }
+
         K8sHandlers::K8sHandlers(
                 const std::string& api_server_url,
                 const std::string &kubeconfig_path,

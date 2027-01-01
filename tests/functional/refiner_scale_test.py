@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import json
+import pathlib
 import sys
 import threading
 import urllib.error
@@ -273,7 +274,10 @@ def test_a_limit_that_is_no_number_stops_the_start(kubernetes: Kubernetes) -> No
         except AssertionError as error:
             assert "exited early" in str(error), error
             assert f"NMC_REFINER_MAX_REPLICAS must be a whole number of at least 1, but it is '{value}'." in str(error)
-            assert server._process.returncode == 1, server._process.returncode
+            # -6 would be an abort; the output says what caused it.
+            assert server._process.returncode == 1, (server._process.returncode, str(error))
+            state = pathlib.Path(server._env["NMC_SERVER_STATE_ROOT"])
+            assert not state.exists(), "the refused start had already begun to save state"
         else:
             raise AssertionError(f"nmc_server started with NMC_REFINER_MAX_REPLICAS={value!r}")
         finally:
