@@ -215,6 +215,9 @@ set(NMC_SERVER_SOURCES
         src/Core/HostMaintenance.cpp
         src/Core/HostMaintenanceAdapters.cpp
         src/Core/HttpServerTuning.cpp
+        src/Core/NamedFields.cpp
+        src/Core/RefusedRequestLog.cpp
+        src/Core/RequestBodySummary.cpp
         src/Core/RouteAccess.cpp
         src/Core/K8sHandlers.cpp
         src/Core/K8sHandlers_Recovery.cpp
@@ -282,6 +285,13 @@ if (PkgConfig_FOUND)
             target_link_libraries(nmc_server PRIVATE PostgreSQL::PostgreSQL)
         endif()
         target_compile_definitions(nmc_server PRIVATE NMC_HAS_LIBPQXX=1)
+        # libpqxx's headers define pqxx::type_name variables in this program that a shared libpqxx
+        # defines too. If the library can see ours, it uses them instead of its own, and both sides
+        # destroy them when the process ends: glibc then aborts ("free(): double free detected")
+        # and the exit code is lost.
+        set(NMC_PRIVATE_SYMBOLS "${CMAKE_CURRENT_SOURCE_DIR}/private-symbols.map")
+        target_link_options(nmc_server PRIVATE "LINKER:--version-script=${NMC_PRIVATE_SYMBOLS}")
+        set_target_properties(nmc_server PROPERTIES LINK_DEPENDS "${NMC_PRIVATE_SYMBOLS}")
     endif()
 endif()
 target_compile_definitions(nmc_server PRIVATE NMC_SERVER_VERSION="${NMC_SERVER_VERSION}")
@@ -321,6 +331,21 @@ if (NMC_SERVER_BUILD_TESTS)
     )
     target_compile_definitions(nmc_route_access_test PRIVATE
             NMC_ROUTE_SOURCE_DIR="${CMAKE_SOURCE_DIR}/src/Core")
+    add_executable(nmc_refused_request_log_test
+            ${CMAKE_SOURCE_DIR}/../tests/unit/refused_request_log_test.cpp
+            src/Core/RefusedRequestLog.cpp
+    )
+    target_link_libraries(nmc_refused_request_log_test PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
+    add_executable(nmc_request_body_summary_test
+            ${CMAKE_SOURCE_DIR}/../tests/unit/request_body_summary_test.cpp
+            src/Core/RequestBodySummary.cpp
+    )
+    target_link_libraries(nmc_request_body_summary_test PRIVATE nlohmann_json::nlohmann_json)
+    add_executable(nmc_named_fields_test
+            ${CMAKE_SOURCE_DIR}/../tests/unit/named_fields_test.cpp
+            src/Core/NamedFields.cpp
+    )
+    target_link_libraries(nmc_named_fields_test PRIVATE nlohmann_json::nlohmann_json)
     add_executable(nmc_deploy_runs_test
             ${CMAKE_SOURCE_DIR}/../tests/unit/deploy_runs_test.cpp
             src/Core/DeployRuns.cpp
@@ -333,6 +358,9 @@ if (NMC_SERVER_BUILD_TESTS)
         target_compile_options(nmc_bounded_lru_cache_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
         target_compile_options(nmc_host_maintenance_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
         target_compile_options(nmc_route_access_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        target_compile_options(nmc_refused_request_log_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        target_compile_options(nmc_request_body_summary_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        target_compile_options(nmc_named_fields_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
         target_compile_options(nmc_deploy_runs_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
 endif()

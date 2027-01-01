@@ -3,6 +3,8 @@
 
 #include "APIRoutes.h"
 #include "K8sHandlers.h"
+#include "LogText.h"
+#include "NamedFields.h"
 #include "VersionCheck.h"
 #include "Utils.h"
 
@@ -4218,6 +4220,14 @@ namespace NMC::Server {
                 requestPayload.dump(),
                 statusAddrTrusted
         );
+
+        // Also recorded when no answer came: the agent may have applied it.
+        nlohmann::json change = namedFields(req.body, {"enabled", "deep_dive", "overhead_budget_pct", "tmr_enabled",
+                                                       "max_parallel_tasks", "force_scan"});
+        const std::string shortAgentId = onOneLine(agentId.substr(0, 160));
+        change["agent_id"] = shortAgentId;
+        change["upstream_status"] = result.transportOk ? nlohmann::json(result.status) : nlohmann::json();
+        recordChange({"tracey-control", "tracey_agent", "control_sent"}, shortAgentId, requestActor(), res, change);
 
         if (!result.transportOk) {
             return sendErrorResponse(res, 502, "Control request failed: " + result.error);

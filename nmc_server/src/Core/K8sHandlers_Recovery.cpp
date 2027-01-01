@@ -1,4 +1,5 @@
 #include "K8sHandlers.h"
+#include "KubernetesMergePatch.h"
 #include "ReleaseSafety.h"
 
 #include <algorithm>
@@ -18,18 +19,6 @@
 
 namespace NMC::Server {
 namespace {
-
-char* mergePatchNamespacedResource(genericClient_t* client, const char* ns,
-                                   const char* name, const char* body) {
-    // The generated client otherwise sends application/json, which Kubernetes
-    // rejects for PATCH even though the same body is valid JSON merge patch.
-    std::unique_ptr<list_t, decltype(&list_freeList)> contentTypes(list_createList(), &list_freeList);
-    if (!contentTypes) throw std::runtime_error("Patch content type could not be allocated.");
-    char contentType[] = "application/merge-patch+json";
-    list_addElement(contentTypes.get(), contentType);
-    return Generic_patchNamespacedResource(client, ns, name, body,
-        nullptr, nullptr, nullptr, nullptr, contentTypes.get());
-}
 
 std::string trimCopy(const std::string& value) {
     const auto first = std::find_if_not(value.begin(), value.end(), [](unsigned char ch) {
@@ -1233,7 +1222,8 @@ void K8sHandlers::handleGetDeploymentRecoveryStatus(const httplib::Request& req,
     sendJsonResponse(res, response);
 }
 
-void K8sHandlers::handleRestartDeployment(const httplib::Request& req, httplib::Response& res) {
+void K8sHandlers::handleRestartDeployment(const httplib::Request& req, httplib::Response& res,
+                                          const ChangeCallback& onAccepted) {
     KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
     std::lock_guard<std::mutex> recoveryLock(recoveryMutex);
     try {
@@ -1425,6 +1415,12 @@ void K8sHandlers::handleRestartDeployment(const httplib::Request& req, httplib::
             return sendErrorResponse(res, patchStatus >= 400 ? patchStatus : 503,
                     "Kubernetes rejected the conditional deployment restart request.");
         }
+        onAccepted({
+                {"cluster_id", clusterId},
+                {"namespace", namespaceName},
+                {"deployment", deploymentName},
+                {"recovery_request_id", requestId}
+        });
 
         nlohmann::json patched;
         try {
@@ -1844,7 +1840,8 @@ void K8sHandlers::handleGetStatefulSetStatus(const httplib::Request& req, httpli
     sendJsonResponse(res, response);
 }
 
-void K8sHandlers::handleRolloutDeploymentImage(const httplib::Request& req, httplib::Response& res) {
+void K8sHandlers::handleRolloutDeploymentImage(const httplib::Request& req, httplib::Response& res,
+                                               const ChangeCallback& onAccepted) {
     KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
     if (!imageRolloutEnabled) {
         return sendErrorResponse(res, 403,
@@ -2095,6 +2092,16 @@ void K8sHandlers::handleRolloutDeploymentImage(const httplib::Request& req, http
             return sendErrorResponse(res, patchStatus >= 400 ? patchStatus : 503,
                     "Kubernetes rejected the conditional Deployment image rollout.");
         }
+        onAccepted({
+                {"cluster_id", clusterId},
+                {"namespace", namespaceName},
+                {"deployment", deploymentName},
+                {"container", containerName},
+                {"image_before", currentImage},
+                {"image_after", image},
+                {"rollout_request_id", requestId},
+                {"change_id", changeId}
+        });
 
         nlohmann::json patched;
         try {
@@ -2131,7 +2138,8 @@ void K8sHandlers::handleRolloutDeploymentImage(const httplib::Request& req, http
 }
 
 void K8sHandlers::handleConfigureAarnnFpvStorage(const httplib::Request& req,
-                                               httplib::Response& res) {
+                                               httplib::Response& res,
+                                               const ChangeCallback& onAccepted) {
     KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
     if (!imageRolloutEnabled) return sendErrorResponse(res, 403, "AARNN FPV configuration requires the enabled Continuum rollout policy.");
     if (!recoveryClientReady || !workloadLogsApiClient) return sendErrorResponse(res, 503, "Authenticated Kubernetes client is unavailable.");
@@ -2266,6 +2274,7 @@ void K8sHandlers::handleConfigureAarnnFpvStorage(const httplib::Request& req,
         }
         const auto resourceVersion = metadata.value("resourceVersion", "");
         if (resourceVersion.empty()) return sendErrorResponse(res, 409, "Deployment resourceVersion is unavailable.");
+        const auto currentRoot = setting->at("value").get<std::string>();
         (*setting)["value"] = desiredRoot;
         (*selected)["image"] = image;
         annotations["neuralmimicry.ai/fpv-storage-request-id"] = requestId;
@@ -2282,6 +2291,18 @@ void K8sHandlers::handleConfigureAarnnFpvStorage(const httplib::Request& req,
         if (!raw || workloadLogsApiClient->response_code < 200 || workloadLogsApiClient->response_code >= 300)
             return sendErrorResponse(res, workloadLogsApiClient->response_code >= 400 ? workloadLogsApiClient->response_code : 502,
             "Kubernetes rejected the conditional FPV storage repair.");
+        onAccepted({
+                {"cluster_id", clusterId},
+                {"namespace", "aarnn"},
+                {"deployment", name},
+                {"container", containerName},
+                {"image_before", expectedImage},
+                {"image_after", image},
+                {"job_root_before", std::regex_match(currentRoot, safePath) ? nlohmann::json(currentRoot) : nlohmann::json()},
+                {"job_root_after", desiredRoot},
+                {"fpv_storage_request_id", requestId},
+                {"change_id", changeId}
+        });
         const auto patched = nlohmann::json::parse(raw.get());
         Models::CloudResponse response;
         response.success = true;
@@ -2302,7 +2323,8 @@ void K8sHandlers::handleConfigureAarnnFpvStorage(const httplib::Request& req,
 }
 
 void K8sHandlers::handleConfigureOctoBot(const httplib::Request &req,
-                                         httplib::Response &res) {
+                                         httplib::Response &res,
+                                         const ChangeCallback &onAccepted) {
   KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
   if (!octobotConfigurationEnabled) {
     return sendErrorResponse(res, 403,
@@ -2550,6 +2572,9 @@ void K8sHandlers::handleConfigureOctoBot(const httplib::Request &req,
     }
 
     bool changed = false;
+    // The main container's settings before the change: true, false, or null
+    // for a setting that is missing or has another value.
+    nlohmann::json before = nlohmann::json::object();
     const auto setPolicy = [&](nlohmann::json &entries,
                                const std::string &targetName,
                                const std::string &variableName,
@@ -2574,6 +2599,11 @@ void K8sHandlers::handleConfigureOctoBot(const httplib::Request &req,
         if (variable != env.end())
           return false;
         variable = it;
+      }
+      if (targetName == "octobot" && variable != env.end()) {
+        const std::string value = variable->value("value", "");
+        if (value == "true" || value == "false")
+          before[variableName] = value == "true";
       }
       if (variable == env.end()) {
         env.push_back({{"name", variableName}, {"value", desiredValue}});
@@ -2645,6 +2675,22 @@ void K8sHandlers::handleConfigureOctoBot(const httplib::Request &req,
           res, patchStatus >= 400 ? patchStatus : 503,
           "Kubernetes rejected the conditional OctoBot configuration request.");
     }
+    nlohmann::json change = {
+        {"cluster_id", clusterId},
+        {"namespace", namespaceName},
+        {"deployment", deploymentName},
+        {"live_execution_before", before["OCTOBOT_LIVE_EXECUTION_ENABLED"]},
+        {"live_execution_after", liveExecution},
+        {"service_integrations_before",
+         before["OCTOBOT_SERVICE_INTEGRATIONS_ENABLED"]},
+        {"service_integrations_after", serviceIntegrationsEnabled},
+        {"octobot_config_request_id", requestId}};
+    // Any printable text without spaces is allowed as change_id here.
+    if (validRequestId(changeId))
+      change["change_id"] = changeId;
+    else
+      change["change_id_length"] = changeId.size();
+    onAccepted(change);
     nlohmann::json patched;
     try {
       patched = nlohmann::json::parse(rawPatched);

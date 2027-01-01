@@ -1,8 +1,10 @@
 // src/Core/K8sHandlers.cpp
 #include "K8sHandlers.h"
+#include "KubernetesMergePatch.h"
 #include "Utils.h" // For Utils::generateUniqueId
 #include <algorithm> // Not as much needed now, but keeping for general utility
 #include <cctype>
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
@@ -11,6 +13,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string> // Required for std::to_string
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -194,6 +197,32 @@ namespace {
         }
         const auto end = value.find_last_not_of(" \t\r\n");
         return value.substr(start, end - start + 1);
+    }
+
+    // An unset or blank name means the default, never "any name".
+    std::string nameFromEnvironment(const char* variable, const std::string& defaultName) {
+        const char* value = std::getenv(variable);
+        const std::string name = value ? trimCopy(value) : "";
+        return name.empty() ? defaultName : name;
+    }
+
+    // A limit that cannot be read must not turn into another limit without
+    // notice, so a bad value ends the start of the server.
+    int refinerMaxReplicasFromEnvironment(int defaultLimit) {
+        const char* value = std::getenv("NMC_REFINER_MAX_REPLICAS");
+        if (value == nullptr) {
+            return defaultLimit;
+        }
+        const std::string text = trimCopy(value);
+        int limit = 0;
+        const auto parsed = std::from_chars(text.data(), text.data() + text.size(), limit);
+        if (parsed.ec != std::errc() || parsed.ptr != text.data() + text.size() || limit < 1) {
+            const std::string message =
+                "NMC_REFINER_MAX_REPLICAS must be a whole number of at least 1, but it is '" + text + "'.";
+            std::cerr << "Error: " << message << std::endl;
+            throw std::invalid_argument(message);
+        }
+        return limit;
     }
 
     std::string toLowerCopy(std::string value) {
@@ -626,6 +655,26 @@ namespace {
         return deploymentJson;
     }
 
+    bool isDeploymentNamed(
+            const nlohmann::json& deployment,
+            const std::string& namespaceName,
+            const std::string& deploymentName
+    ) {
+        if (!deployment.is_object() || !deployment.contains("metadata") || !deployment["metadata"].is_object()) {
+            return false;
+        }
+        const auto& metadata = deployment["metadata"];
+        return metadata.value("namespace", "") == namespaceName && metadata.value("name", "") == deploymentName;
+    }
+
+    std::optional<std::int64_t> wantedReplicas(const nlohmann::json& deployment) {
+        if (!deployment.contains("spec") || !deployment["spec"].is_object()
+                || !deployment["spec"].contains("replicas") || !deployment["spec"]["replicas"].is_number_integer()) {
+            return std::nullopt;
+        }
+        return deployment["spec"]["replicas"].get<std::int64_t>();
+    }
+
     nlohmann::json refinerDeploymentSummary(
             const nlohmann::json& deploymentJson,
             const std::string& fallbackNamespace,
@@ -700,6 +749,10 @@ namespace NMC {
         int KubernetesCallScope::abortAfterDeadline(void* data, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
             const auto* scope = static_cast<const KubernetesCallScope*>(data);
             return scope != nullptr && std::chrono::steady_clock::now() >= scope->deadline_ ? 1 : 0;
+        }
+
+        void K8sHandlers::checkSettings() {
+            refinerMaxReplicasFromEnvironment(1);
         }
 
         K8sHandlers::K8sHandlers(
@@ -780,6 +833,9 @@ namespace NMC {
                     << std::endl;
               }
             }
+            refinerNamespace = nameFromEnvironment("NMC_REFINER_NAMESPACE", refinerNamespace);
+            refinerDeployment = nameFromEnvironment("NMC_REFINER_DEPLOYMENT", refinerDeployment);
+            refinerMaxReplicas = refinerMaxReplicasFromEnvironment(refinerMaxReplicas);
             // Initialize Kubernetes C client
             int rc = 0;
             if (!kubeconfig_path.empty()) {
@@ -1140,11 +1196,6 @@ namespace NMC {
                     return sendErrorResponse(res, 400, "Missing required parameters: name or region.");
                 }
 
-                genericClient_t *genericClient = getGenericClient(K8S_CLUSTER_CRD_GROUP, K8S_CLUSTER_CRD_VERSION, K8S_CLUSTER_CRD_PLURAL);
-                if (!genericClient) {
-                    return sendErrorResponse(res, 500, "Failed to create generic Kubernetes client.");
-                }
-
                 // Construct the Kubernetes object for the CRD
                 nlohmann::json k8sObject = {
                         {"apiVersion", K8S_CLUSTER_CRD_GROUP + "/" + K8S_CLUSTER_CRD_VERSION},
@@ -1153,43 +1204,32 @@ namespace NMC {
                         {"spec", {{"region", region}, {"state", "Running"}}} // Initial state
                 };
 
-                char *created_object_str = Generic_createNamespacedResource(
-                        genericClient,
-                        (char*)"default", // Assuming namespace 'default' for now
-                        (char*)k8sObject.dump().c_str()
-                );
-
-                if (created_object_str) {
-                    auto created_obj = nlohmann::json::parse(created_object_str);
-                    if (auto newCluster = parseKubernetesObjectToK8sCluster(created_obj)) {
-                        bool snapshotChanged = false;
-                        const int64_t mutationTs = static_cast<int64_t>(std::time(nullptr)) * 1000;
-                        {
-                            std::lock_guard<std::mutex> lock(dataMutex);
-                            snapshotChanged = upsertClusterRecord(k8sClustersRef, *newCluster);
-                        }
-                        Models::CloudResponse apiResponse;
-                        apiResponse.success = true;
-                        apiResponse.message = "K8s cluster '" + name + "' created successfully.";
-                        apiResponse.data = newCluster->toJsonString();
-                        sendJsonResponse(res, apiResponse);
-                        if (snapshotChanged && scheduleStateSnapshot) {
-                            scheduleStateSnapshot(mutationTs);
-                        }
-                    } else {
-                        sendErrorResponse(res, 500, "Failed to parse created Kubernetes object for cluster '" + name + "'.");
-                    }
-                } else if (apiClient->response_code == 409) {
-                    sendErrorResponse(res, 409, "K8s cluster '" + name + "' already exists.");
-                } else {
-                    std::string error_message = "Failed to create K8s cluster '" + name + "'.";
-                    if (apiClient->response_code >= 400) {
-                        error_message += " Error code: " + std::to_string(apiClient->response_code);
-                    }
-                    sendErrorResponse(res, apiClient->response_code, error_message);
+                const std::string objectBody = k8sObject.dump();
+                const auto created = callGeneric(K8S_CLUSTER_CRD_GROUP, K8S_CLUSTER_CRD_VERSION, K8S_CLUSTER_CRD_PLURAL,
+                        [&](genericClient_t* client) {
+                            return Generic_createNamespacedResource(client, "default", objectBody.c_str());
+                        });
+                const auto newCluster = created.returned("K8sCluster", name)
+                        ? parseKubernetesObjectToK8sCluster(created.body)
+                        : std::nullopt;
+                if (!newCluster) {
+                    return sendErrorResponse(res, created.errorStatus(),
+                                             created.failure("K8s cluster '" + name + "'", "created"));
                 }
-                if (created_object_str) free(created_object_str);
-                genericClient_free(genericClient);
+                bool snapshotChanged = false;
+                const int64_t mutationTs = static_cast<int64_t>(std::time(nullptr)) * 1000;
+                {
+                    std::lock_guard<std::mutex> lock(dataMutex);
+                    snapshotChanged = upsertClusterRecord(k8sClustersRef, *newCluster);
+                }
+                Models::CloudResponse apiResponse;
+                apiResponse.success = true;
+                apiResponse.message = "K8s cluster '" + name + "' created successfully.";
+                apiResponse.data = newCluster->toJsonString();
+                sendJsonResponse(res, apiResponse);
+                if (snapshotChanged && scheduleStateSnapshot) {
+                    scheduleStateSnapshot(mutationTs);
+                }
 
             } catch (const std::exception& e) {
                 sendErrorResponse(res, 500, "Server error: " + std::string(e.what()));
@@ -1204,44 +1244,29 @@ namespace NMC {
                     return sendErrorResponse(res, 400, "Missing cluster ID.");
                 }
 
-                genericClient_t *genericClient = getGenericClient(K8S_CLUSTER_CRD_GROUP, K8S_CLUSTER_CRD_VERSION, K8S_CLUSTER_CRD_PLURAL);
-                if (!genericClient) {
-                    return sendErrorResponse(res, 500, "Failed to create generic Kubernetes client.");
+                const auto deleted = callGeneric(K8S_CLUSTER_CRD_GROUP, K8S_CLUSTER_CRD_VERSION, K8S_CLUSTER_CRD_PLURAL,
+                        [&](genericClient_t* client) {
+                            return Generic_deleteNamespacedResource(client, "default", id.c_str());
+                        });
+                // NMC keeps its own entry, so that the delete can be tried again.
+                if (!deleted.ok()) {
+                    return sendErrorResponse(res, deleted.errorStatus(),
+                                             deleted.failure("K8s cluster '" + id + "'", "deleted"));
                 }
-
-                char *deleted_object_str = Generic_deleteNamespacedResource(
-                        genericClient,
-                        (char*)"default", // Assuming namespace 'default'
-                        (char*)id.c_str()
-                );
-
-                if (deleted_object_str) {
-                    bool snapshotChanged = false;
-                    const int64_t mutationTs = static_cast<int64_t>(std::time(nullptr)) * 1000;
-                    {
-                        std::lock_guard<std::mutex> lock(dataMutex);
-                        snapshotChanged = removeClusterRecord(k8sClustersRef, id);
-                    }
-                    // Successfully deleted, parse and send response
-                    Models::CloudResponse apiResponse;
-                    apiResponse.success = true;
-                    apiResponse.message = "K8s cluster '" + id + "' deleted successfully.";
-                    apiResponse.data = nlohmann::json::parse(deleted_object_str); // Or just a success message
-                    sendJsonResponse(res, apiResponse);
-                    if (snapshotChanged && scheduleStateSnapshot) {
-                        scheduleStateSnapshot(mutationTs);
-                    }
-                } else if (apiClient->response_code == 404) {
-                    sendErrorResponse(res, 404, "K8s cluster '" + id + "' not found.");
-                } else {
-                    std::string error_message = "Failed to delete K8s cluster '" + id + "'.";
-                    if (apiClient->response_code >= 400) {
-                        error_message += " Error code: " + std::to_string(apiClient->response_code);
-                    }
-                    sendErrorResponse(res, apiClient->response_code, error_message);
+                bool snapshotChanged = false;
+                const int64_t mutationTs = static_cast<int64_t>(std::time(nullptr)) * 1000;
+                {
+                    std::lock_guard<std::mutex> lock(dataMutex);
+                    snapshotChanged = removeClusterRecord(k8sClustersRef, id);
                 }
-                if (deleted_object_str) free(deleted_object_str);
-                genericClient_free(genericClient);
+                Models::CloudResponse apiResponse;
+                apiResponse.success = true;
+                apiResponse.message = "K8s cluster '" + id + "' deleted successfully.";
+                apiResponse.data = deleted.body;
+                sendJsonResponse(res, apiResponse);
+                if (snapshotChanged && scheduleStateSnapshot) {
+                    scheduleStateSnapshot(mutationTs);
+                }
 
             } catch (const std::exception& e) {
                 sendErrorResponse(res, 500, "Server error: " + std::string(e.what()));
@@ -2647,7 +2672,11 @@ users:
             }
         }
 
-        void K8sHandlers::handleScaleRefiner(const httplib::Request& req, httplib::Response& res) {
+        void K8sHandlers::handleScaleRefiner(
+                const httplib::Request& req,
+                httplib::Response& res,
+                const ChangeCallback& onAccepted
+        ) {
             KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
             try {
                 auto jsonBody = nlohmann::json::parse(req.body);
@@ -2655,20 +2684,25 @@ users:
                     return sendErrorResponse(res, 400, "Invalid JSON body. Expected an object.");
                 }
 
-                std::string namespaceName = trimCopy(jsonBody.value("namespace", "refiner"));
-                std::string deploymentName = trimCopy(jsonBody.value("deployment", "refiner"));
-                if (namespaceName.empty()) {
-                    namespaceName = "refiner";
-                }
-                if (deploymentName.empty()) {
-                    deploymentName = "refiner";
+                // A missing or blank name means the configured one. Any other
+                // name is refused before the Kubernetes API is asked.
+                const std::string requestedNamespace = trimCopy(jsonBody.value("namespace", refinerNamespace));
+                const std::string requestedDeployment = trimCopy(jsonBody.value("deployment", refinerDeployment));
+                if ((!requestedNamespace.empty() && requestedNamespace != refinerNamespace)
+                        || (!requestedDeployment.empty() && requestedDeployment != refinerDeployment)) {
+                    return sendErrorResponse(
+                            res,
+                            403,
+                            "This route scales only deployment '" + refinerDeployment
+                                    + "' in namespace '" + refinerNamespace + "'."
+                    );
                 }
 
-                int replicas = -1;
+                std::int64_t replicas = -1;
                 if (jsonBody.contains("replicas")) {
                     const auto& replicasNode = jsonBody["replicas"];
                     if (replicasNode.is_number_integer()) {
-                        replicas = replicasNode.get<int>();
+                        replicas = replicasNode.get<std::int64_t>();
                     } else if (replicasNode.is_string()) {
                         try {
                             replicas = std::stoi(trimCopy(replicasNode.get<std::string>()));
@@ -2677,8 +2711,17 @@ users:
                         }
                     }
                 }
-                if (replicas < 0 || replicas > 100) {
-                    return sendErrorResponse(res, 400, "replicas must be an integer in range 0-100.");
+                if (replicas < 0) {
+                    return sendErrorResponse(res, 400, "replicas must be a whole number of at least 0.");
+                }
+                if (replicas > refinerMaxReplicas) {
+                    return sendErrorResponse(
+                            res,
+                            400,
+                            "The limit for Refiner replicas is " + std::to_string(refinerMaxReplicas)
+                                    + " (NMC_REFINER_MAX_REPLICAS); Refiner's jobs and file stores"
+                                      " expect a single process."
+                    );
                 }
 
                 genericClient_t* deploymentClient = getGenericClient("apps", "v1", "deployments");
@@ -2686,63 +2729,51 @@ users:
                     return sendErrorResponse(res, 500, "Failed to create deployment client.");
                 }
 
-                auto deploymentJson = resolveRefinerDeployment(deploymentClient, namespaceName, deploymentName);
-                if (!deploymentJson || !deploymentJson->is_object()) {
-                    genericClient_free(deploymentClient);
+                // The status route shares this lookup, which may answer with a
+                // Deployment of another name. Only the configured one is changed.
+                clearLastAnswer();
+                const auto deploymentJson =
+                        resolveRefinerDeployment(deploymentClient, refinerNamespace, refinerDeployment);
+                genericClient_free(deploymentClient);
+                if (!deploymentJson || !isDeploymentNamed(*deploymentJson, refinerNamespace, refinerDeployment)) {
                     return sendErrorResponse(
                             res,
                             404,
-                            "Refiner deployment '" + deploymentName + "' not found in namespace '" + namespaceName + "'."
+                            "Refiner deployment '" + refinerDeployment + "' not found in namespace '"
+                                    + refinerNamespace + "'."
                     );
                 }
 
-                if (deploymentJson->contains("metadata") && (*deploymentJson)["metadata"].is_object()) {
-                    const auto& metadata = (*deploymentJson)["metadata"];
-                    namespaceName = metadata.value("namespace", namespaceName);
-                    deploymentName = metadata.value("name", deploymentName);
+                const std::string patchBody = nlohmann::json{{"spec", {{"replicas", replicas}}}}.dump();
+                const auto patched = callGeneric("apps", "v1", "deployments", [&](genericClient_t* client) {
+                    return mergePatchNamespacedResource(
+                            client, refinerNamespace.c_str(), refinerDeployment.c_str(), patchBody.c_str());
+                });
+                const auto acceptedReplicas = patched.returned("Deployment", refinerDeployment)
+                        ? wantedReplicas(patched.body)
+                        : std::nullopt;
+                if (!acceptedReplicas) {
+                    return sendErrorResponse(
+                            res,
+                            patched.errorStatus(),
+                            patched.failure("Refiner's deployment", "scaled")
+                    );
                 }
 
-                nlohmann::json patchBody = {
-                        {"spec", {{"replicas", replicas}}}
-                };
-                char* patchedRaw = Generic_patchNamespacedResource(
-                        deploymentClient,
-                        (char*)namespaceName.c_str(),
-                        (char*)deploymentName.c_str(),
-                        (char*)patchBody.dump().c_str(),
-                        NULL,
-                        NULL,
-                        NULL,
-                        NULL,
-                        NULL
-                );
-                genericClient_free(deploymentClient);
-
-                if (!patchedRaw) {
-                    if (apiClient && apiClient->response_code == 404) {
-                        return sendErrorResponse(
-                                res,
-                                404,
-                                "Refiner deployment '" + deploymentName + "' not found in namespace '" + namespaceName + "'."
-                        );
-                    }
-                    const int statusCode = (apiClient && apiClient->response_code >= 400) ? apiClient->response_code : 500;
-                    return sendErrorResponse(res, statusCode, "Failed to scale Refiner deployment.");
+                if (onAccepted) {
+                    const auto replicasBefore = wantedReplicas(*deploymentJson);
+                    onAccepted({
+                            {"namespace", refinerNamespace},
+                            {"deployment", refinerDeployment},
+                            {"replicas_before", replicasBefore ? nlohmann::json(*replicasBefore) : nlohmann::json()},
+                            {"replicas_after", *acceptedReplicas}
+                    });
                 }
-
-                nlohmann::json patchedJson;
-                try {
-                    patchedJson = nlohmann::json::parse(patchedRaw);
-                } catch (const std::exception&) {
-                    free(patchedRaw);
-                    return sendErrorResponse(res, 500, "Failed to parse scaled deployment response.");
-                }
-                free(patchedRaw);
 
                 Models::CloudResponse apiResponse;
                 apiResponse.success = true;
                 apiResponse.message = "Refiner deployment scaled successfully.";
-                apiResponse.data = refinerDeploymentSummary(patchedJson, namespaceName, deploymentName);
+                apiResponse.data = refinerDeploymentSummary(patched.body, refinerNamespace, refinerDeployment);
                 sendJsonResponse(res, apiResponse);
             } catch (const nlohmann::json::parse_error& e) {
                 sendErrorResponse(res, 400, "Invalid JSON body: " + std::string(e.what()));
@@ -2751,149 +2782,14 @@ users:
             }
         }
 
-        void K8sHandlers::handleResumeK8sCluster(const httplib::Request& req, httplib::Response& res) {
-            KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
-            try {
-                std::string id = extractClusterIdentifierFromRequest(req);
-                if (id.empty()) {
-                    return sendErrorResponse(res, 400, "Missing cluster ID.");
-                }
-
-                genericClient_t *genericClient = getGenericClient(K8S_CLUSTER_CRD_GROUP, K8S_CLUSTER_CRD_VERSION, K8S_CLUSTER_CRD_PLURAL);
-                if (!genericClient) {
-                    return sendErrorResponse(res, 500, "Failed to create generic Kubernetes client.");
-                }
-
-                // Patch the CRD to change its state to "Running"
-                nlohmann::json patch_body = {
-                        {"spec", {{"state", "Running"}}}
-                };
-
-                // FIX: The signature for Generic_patchNamespacedResource has changed.
-                // The content type is no longer a simple char*. Passing NULL to satisfy the compiler.
-                // NOTE: For this to work at runtime, the API server must know the patch type.
-                // The correct method with this library version is likely to set the 'Content-Type'
-                // header in the 'headerParameters' argument, which is more complex.
-                char *patched_object_str = Generic_patchNamespacedResource(
-                        genericClient,
-                        (char*)"default", // Assuming namespace 'default'
-                        (char*)id.c_str(),
-                        (char*)patch_body.dump().c_str(),
-                        NULL, // queryParameters
-                        NULL, // headerParameters
-                        NULL, // formParameters
-                        NULL, // cType -> This argument now expects a list_t*, not char*
-                        NULL  // contentType
-                );
-
-                if (patched_object_str) {
-                    auto patched_obj = nlohmann::json::parse(patched_object_str);
-                    if (auto updatedCluster = parseKubernetesObjectToK8sCluster(patched_obj)) {
-                        bool snapshotChanged = false;
-                        const int64_t mutationTs = static_cast<int64_t>(std::time(nullptr)) * 1000;
-                        {
-                            std::lock_guard<std::mutex> lock(dataMutex);
-                            snapshotChanged = upsertClusterRecord(k8sClustersRef, *updatedCluster);
-                        }
-                        Models::CloudResponse apiResponse;
-                        apiResponse.success = true;
-                        apiResponse.message = "K8s cluster '" + id + "' resumed successfully.";
-                        apiResponse.data = updatedCluster->toJsonString();
-                        sendJsonResponse(res, apiResponse);
-                        if (snapshotChanged && scheduleStateSnapshot) {
-                            scheduleStateSnapshot(mutationTs);
-                        }
-                    } else {
-                        sendErrorResponse(res, 500, "Failed to parse patched Kubernetes object for cluster '" + id + "'.");
-                    }
-                } else if (apiClient->response_code == 404) {
-                    sendErrorResponse(res, 404, "K8s cluster '" + id + "' not found.");
-                } else {
-                    std::string error_message = "Failed to resume K8s cluster '" + id + "'.";
-                    if (apiClient->response_code >= 400) {
-                        error_message += " Error code: " + std::to_string(apiClient->response_code);
-                    }
-                    sendErrorResponse(res, apiClient->response_code, error_message);
-                }
-                if (patched_object_str) free(patched_object_str);
-                genericClient_free(genericClient);
-
-            } catch (const std::exception& e) {
-                sendErrorResponse(res, 500, "Server error: " + std::string(e.what()));
-            }
+        void K8sHandlers::handleResumeK8sCluster(const httplib::Request&, httplib::Response& res) {
+            sendErrorResponse(res, 501, "Resuming a K8s cluster is not supported yet; nothing was changed.");
         }
 
-        void K8sHandlers::handleSuspendK8sCluster(const httplib::Request& req, httplib::Response& res) {
-            KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
-            try {
-                std::string id = extractClusterIdentifierFromRequest(req);
-                if (id.empty()) {
-                    return sendErrorResponse(res, 400, "Missing cluster ID.");
-                }
-
-                genericClient_t *genericClient = getGenericClient(K8S_CLUSTER_CRD_GROUP, K8S_CLUSTER_CRD_VERSION, K8S_CLUSTER_CRD_PLURAL);
-                if (!genericClient) {
-                    return sendErrorResponse(res, 500, "Failed to create generic Kubernetes client.");
-                }
-
-                // Patch the CRD to change its state to "Suspended"
-                nlohmann::json patch_body = {
-                        {"spec", {{"state", "Suspended"}}}
-                };
-
-                // FIX: The signature for Generic_patchNamespacedResource has changed.
-                // The content type is no longer a simple char*. Passing NULL to satisfy the compiler.
-                // See note in handleResumeK8sCluster.
-                char *patched_object_str = Generic_patchNamespacedResource(
-                        genericClient,
-                        (char*)"default", // Assuming namespace 'default'
-                        (char*)id.c_str(),
-                        (char*)patch_body.dump().c_str(),
-                        NULL, // queryParameters
-                        NULL, // headerParameters
-                        NULL, // formParameters
-                        NULL, // cType -> This argument now expects a list_t*, not char*
-                        NULL  // contentType
-                );
-
-                if (patched_object_str) {
-                    auto patched_obj = nlohmann::json::parse(patched_object_str);
-                    if (auto updatedCluster = parseKubernetesObjectToK8sCluster(patched_obj)) {
-                        bool snapshotChanged = false;
-                        const int64_t mutationTs = static_cast<int64_t>(std::time(nullptr)) * 1000;
-                        {
-                            std::lock_guard<std::mutex> lock(dataMutex);
-                            snapshotChanged = upsertClusterRecord(k8sClustersRef, *updatedCluster);
-                        }
-                        Models::CloudResponse apiResponse;
-                        apiResponse.success = true;
-                        apiResponse.message = "K8s cluster '" + id + "' suspended successfully.";
-                        apiResponse.data = updatedCluster->toJsonString();
-                        sendJsonResponse(res, apiResponse);
-                        if (snapshotChanged && scheduleStateSnapshot) {
-                            scheduleStateSnapshot(mutationTs);
-                        }
-                    } else {
-                        sendErrorResponse(res, 500, "Failed to parse patched Kubernetes object for cluster '" + id + "'.");
-                    }
-                } else if (apiClient->response_code == 404) {
-                    sendErrorResponse(res, 404, "K8s cluster '" + id + "' not found.");
-                } else {
-                    std::string error_message = "Failed to suspend K8s cluster '" + id + "'.";
-                    if (apiClient->response_code >= 400) {
-                        error_message += " Error code: " + std::to_string(apiClient->response_code);
-                    }
-                    sendErrorResponse(res, apiClient->response_code, error_message);
-                }
-                if (patched_object_str) free(patched_object_str);
-                genericClient_free(genericClient);
-
-            } catch (const std::exception& e) {
-                sendErrorResponse(res, 500, "Server error: " + std::string(e.what()));
-            }
+        void K8sHandlers::handleSuspendK8sCluster(const httplib::Request&, httplib::Response& res) {
+            sendErrorResponse(res, 501, "Suspending a K8s cluster is not supported yet; nothing was changed.");
         }
 
-        // Vcluster management implementation
         void K8sHandlers::handleListVClusters(const httplib::Request& req, httplib::Response& res) {
             KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
             try {
@@ -3083,79 +2979,24 @@ users:
                     return sendErrorResponse(res, 400, "Missing vcluster identifier.");
                 }
 
-                // Find and delete the vcluster StatefulSet and its namespace
-                genericClient_t *namespaceClient = getGenericClient("", "v1", "namespaces");
-                if (!namespaceClient) {
-                    return sendErrorResponse(res, 500, "Failed to create namespace client.");
+                LocatedVCluster located;
+                std::string locateError;
+                const int locateStatus = locateVCluster(id, located, locateError);
+                if (locateStatus != 200) {
+                    return sendErrorResponse(res, locateStatus, locateError);
                 }
 
-                char *ns_list_str = Generic_list(namespaceClient);
-                if (!ns_list_str) {
-                    genericClient_free(namespaceClient);
-                    return sendErrorResponse(res, 500, "Failed to list namespaces.");
+                // Deleting the namespace deletes the StatefulSet with it. One
+                // request means that nothing is half deleted after a refusal,
+                // and NMC keeps the configuration for a second try.
+                const auto deleted = callGeneric("", "v1", "namespaces", [&](genericClient_t* client) {
+                    return Generic_deleteResource(client, located.namespaceName.c_str());
+                });
+                if (!deleted.ok()) {
+                    return sendErrorResponse(res, deleted.errorStatus(),
+                                             deleted.failure("VCluster '" + id + "' (namespace '" + located.namespaceName + "')",
+                                                             "deleted"));
                 }
-
-                auto ns_list = nlohmann::json::parse(ns_list_str);
-                free(ns_list_str);
-
-                genericClient_t *stsClient = getGenericClient("apps", "v1", "statefulsets");
-                if (!stsClient) {
-                    genericClient_free(namespaceClient);
-                    return sendErrorResponse(res, 500, "Failed to create StatefulSet client.");
-                }
-
-                bool found = false;
-                std::string target_namespace;
-
-                if (ns_list.contains("items") && ns_list["items"].is_array()) {
-                    for (const auto& ns : ns_list["items"]) {
-                        std::string ns_name = ns["metadata"].value("name", "");
-                        if (ns_name.find("vcluster") == std::string::npos) {
-                            continue;
-                        }
-
-                        char *sts_read_str = Generic_readNamespacedResource(
-                            stsClient,
-                            (char*)ns_name.c_str(),
-                            (char*)id.c_str()
-                        );
-
-                        if (sts_read_str) {
-                            auto sts = nlohmann::json::parse(sts_read_str);
-                            free(sts_read_str);
-
-                            auto labels = sts["metadata"].value("labels", nlohmann::json::object());
-                            if (labels.value("vcluster.loft.sh/managed-by", "") == "nmc-server") {
-                                target_namespace = ns_name;
-                                found = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                if (!found) {
-                    genericClient_free(stsClient);
-                    genericClient_free(namespaceClient);
-                    return sendErrorResponse(res, 404, "VCluster '" + id + "' not found.");
-                }
-
-                // Delete the StatefulSet
-                char *sts_delete_str = Generic_deleteNamespacedResource(
-                    stsClient,
-                    (char*)target_namespace.c_str(),
-                    (char*)id.c_str()
-                );
-                if (sts_delete_str) free(sts_delete_str);
-                genericClient_free(stsClient);
-
-                // Optionally delete the namespace
-                char *ns_delete_str = Generic_deleteResource(
-                    namespaceClient,
-                    (char*)target_namespace.c_str()
-                );
-                if (ns_delete_str) free(ns_delete_str);
-                genericClient_free(namespaceClient);
 
                 bool removedConfig = false;
                 {

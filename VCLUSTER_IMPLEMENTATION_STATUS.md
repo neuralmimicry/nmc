@@ -9,9 +9,9 @@ This is the current-state status for the vcluster surface in this repository.
 | Basic create | yes | yes | CLI requires `name` and accepts optional `namespace` and advanced JSON configuration. |
 | Advanced create config payload | yes | yes | Available through `POST /vcluster/create` and `nmc vcluster create --config-file PATH`; the CLI accepts a JSON object up to 1 MiB and validates it before network access. |
 | Delete / get / list / kubeconfig | yes | yes | Fully wired through `CloudAPIClient` and `VClusterCommands.cpp`. |
-| Pause / resume | yes | yes | Implemented with StatefulSet replica patching and annotations. |
-| Backup / restore | yes | yes | Backup uses `ConfigMap` storage in `vcluster-backups`. |
-| Upgrade | yes | yes | Patches the vcluster image tag on the StatefulSet. |
+| Pause / resume | no | no | Not supported yet: the routes answer with 501 and change nothing. |
+| Backup / restore | yes | yes | Backup uses `ConfigMap` storage in `vcluster-backups` and reports success only when Kubernetes returned the stored object. |
+| Upgrade | no | no | Not supported yet: the route answers with 501 and changes nothing. |
 | Config get / update | yes | yes | Update replaces stored config metadata but does not fully hot-apply changes. |
 | Metrics / health / resources | yes | yes | Metrics are pod/state summaries, not full usage telemetry. |
 | Config persistence across server restart | no | no | Config registry is in-memory. |

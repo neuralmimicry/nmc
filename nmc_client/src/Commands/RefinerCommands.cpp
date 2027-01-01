@@ -373,8 +373,8 @@ int RefinerStatusCommand::execute(const std::map<std::string, std::string>& pars
 
 RefinerScaleCommand::RefinerScaleCommand(std::shared_ptr<NMC::Core::CloudAPIClient> client)
     : BaseCommand("scale", "Scale Refiner deployment replicas", std::move(client)) {
-    usage = "nmc refiner scale --replicas 2 [--namespace refiner] [--context CONTEXT] [--timeout 180] [--server]";
-    examples = "nmc refiner scale --replicas 4 --namespace refiner\nnmc refiner scale --replicas 2 --namespace refiner --server";
+    usage = "nmc refiner scale --replicas 1 [--namespace refiner] [--context CONTEXT] [--timeout 180] [--server]";
+    examples = "nmc refiner scale --replicas 1 --namespace refiner\nnmc refiner scale --replicas 0 --namespace refiner --server";
     addFlag(CLI::Flag("r", "replicas", "Replica count", CLI::FlagType::Int, true));
     addFlag(CLI::Flag("n", "namespace", "Kubernetes namespace", CLI::FlagType::String, false, "refiner"));
     addFlag(CLI::Flag("c", "context", "kubectl context", CLI::FlagType::String, false));

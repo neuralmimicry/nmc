@@ -5,6 +5,7 @@
 #include "K8sHandlers.h"
 #include "../Models/VClusterConfig.h"
 #include "Utils.h"
+#include <algorithm>
 #include <cctype>
 #include <cstdlib>
 #include <ctime>
@@ -91,6 +92,42 @@ namespace NMC {
             return true;
         }
 
+        bool K8sHandlers::K8sCallResult::returned(const std::string& kind, const std::string& name) const {
+            return ok() && body.is_object() && body.value("kind", nlohmann::json()) == kind
+                && body.contains("metadata") && body["metadata"].is_object()
+                && body["metadata"].value("name", nlohmann::json()) == name;
+        }
+
+        std::string K8sHandlers::K8sCallResult::failure(const std::string& subject, const std::string& participle) const {
+            if (status < 300) {
+                return "It is not known whether " + subject + " was " + participle + ": Kubernetes "
+                    + (ok() ? "answered with status " + std::to_string(status) + " but not with the expected object."
+                            : std::string("gave no answer."));
+            }
+            std::string reason;
+            if (body.is_object() && body.contains("reason") && body["reason"].is_string()) {
+                reason = body["reason"].get<std::string>();
+            }
+            const bool oneWord = !reason.empty() && reason.size() <= 64
+                && std::all_of(reason.begin(), reason.end(), [](unsigned char ch) { return std::isalpha(ch) != 0; });
+            return subject + " was not " + participle + ": Kubernetes refused it with status " + std::to_string(status)
+                + (oneWord ? " (" + reason + ")." : ".");
+        }
+
+        int K8sHandlers::K8sCallResult::errorStatus() const {
+            return status >= 400 && status != 401 ? static_cast<int>(status) : 502;
+        }
+
+        void K8sHandlers::clearLastAnswer() {
+            if (!apiClient) {
+                return;
+            }
+            std::free(apiClient->dataReceived);
+            apiClient->dataReceived = nullptr;
+            apiClient->dataReceivedLen = 0;
+            apiClient->response_code = 0;
+        }
+
         K8sHandlers::K8sCallResult K8sHandlers::callGeneric(const std::string& group,
                                                             const std::string& version,
                                                             const std::string& plural,
@@ -101,9 +138,7 @@ namespace NMC {
             if (!client) {
                 return result;
             }
-            if (apiClient) {
-                apiClient->response_code = 0;
-            }
+            clearLastAnswer();
             std::unique_ptr<char, void (*)(void*)> raw(call(client.get()), &std::free);
             result.status = apiClient ? apiClient->response_code : 0;
             if (raw && *raw.get() != '\0') {

@@ -3,30 +3,21 @@
 Server safety contract test:
 - Ensure API routes (except docs + unauthenticated health) use the shared guard.
 - Ensure guard invocation exists in each protected route body.
-- Ensure sensitive endpoint prefixes remain excluded from body logging.
+- Ensure no log statement writes a request body.
 """
 
 from __future__ import annotations
 
 import re
+import sys
 from dataclasses import dataclass
 from typing import List
 
-from server_route_sources import read_route_registration_source
+from server_route_sources import REPO_ROOT, read_route_registration_source, read_text
 
 
+SERVER_SOURCE_DIR = REPO_ROOT / "nmc_server" / "src"
 DOCS_STATIC_PATHS = {"/", "/index.html", "/docs", "/login", "/logout", "/auth/login"}
-REDACTION_MINIMUM_PREFIXES = {
-    "/ssh/create",
-    "/vm/create",
-    "/model/upload",
-    "/connections/make",
-    "/openshift/clusters/request",
-    "/openstack/clusters/request",
-    "/proxmox/clusters/request",
-    "/node/recruit",
-    "/devices/controllers/actions",
-}
 
 
 @dataclass(frozen=True)
@@ -102,50 +93,46 @@ def ensure_guarded_routes(routes: List[RouteRegistration]) -> List[str]:
     return failures
 
 
-def extract_redaction_prefixes(src: str) -> List[str]:
-    section = re.search(
-        r"bool\s+APIRoutes::shouldLogBody\(const std::string& path\)\s+const\s*\{(.*?)\n\s*return true;\n\s*\}",
-        src,
-        re.DOTALL,
-    )
-    if not section:
-        print("[safety-test] failed to locate shouldLogBody implementation", file=sys.stderr)
-        sys.exit(1)
-    prefixes = sorted(set(re.findall(r'"([^"]+)"', section.group(1))))
-    if not prefixes:
-        print("[safety-test] no redacted prefixes detected in shouldLogBody", file=sys.stderr)
-        sys.exit(1)
-    if "path.rfind(prefix, 0) == 0" not in section.group(1):
-        print("[safety-test] shouldLogBody no longer performs prefix-based path redaction checks", file=sys.stderr)
-        sys.exit(1)
-    return prefixes
+def log_statements_with_request_body() -> List[str]:
+    """Statements that write to a log and name a request's body. Only the
+    summary (size and field names) may be made from it."""
+    statement = re.compile(r"(?:std::c(?:out|err|log)\b|spdlog::\w+\s*\().*?;\s*$", re.DOTALL | re.MULTILINE)
+    failures: List[str] = []
+    for path in sorted(SERVER_SOURCE_DIR.rglob("*")):
+        if path.suffix not in {".cpp", ".h", ".inl"}:
+            continue
+        source = read_text(path)
+        for match in statement.finditer(source):
+            text = re.sub(r"requestBodySummary\([^;]*?\)", "", match.group(0))
+            if re.search(r"\breq(?:uest)?\.body\b", text):
+                line = source.count("\n", 0, match.start()) + 1
+                failures.append(f"{path.relative_to(SERVER_SOURCE_DIR)}:{line}")
+    return failures
 
 
 def main() -> int:
     route_src = read_route_registration_source()
-    src = route_src
     routes = collect_routes(route_src)
     guard_failures = ensure_guarded_routes(routes)
 
-    redacted_prefixes = set(extract_redaction_prefixes(src))
-    missing_redactions = sorted(REDACTION_MINIMUM_PREFIXES - redacted_prefixes)
+    logged_bodies = log_statements_with_request_body()
 
-    if guard_failures or missing_redactions:
+    if guard_failures or logged_bodies:
         print("[safety-test] server safety contract violations detected:")
         if guard_failures:
             print("  guarded route failures:")
             for failure in guard_failures:
                 print(f"    - {failure}")
-        if missing_redactions:
-            print("  missing required redaction prefixes:")
-            for prefix in missing_redactions:
-                print(f"    - {prefix}")
+        if logged_bodies:
+            print("  log statements with a request body:")
+            for failure in logged_bodies:
+                print(f"    - {failure}")
         return 1
 
     protected_route_count = sum(1 for route in routes if not is_docs_or_public_health(route.path))
     print(
-        f"[safety-test] OK: validated {protected_route_count} protected routes and "
-        f"{len(redacted_prefixes)} body-redaction prefixes."
+        f"[safety-test] OK: validated {protected_route_count} protected routes; "
+        "no log statement writes a request body."
     )
     return 0
 

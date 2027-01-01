@@ -2,6 +2,9 @@
 // Request logging, auth/session flows, access policy checks, and server metadata handlers.
 
 #include "APIRoutes.h"
+#include "LogText.h"
+#include "RefusedRequestLog.h"
+#include "RequestBodySummary.h"
 #include "RouteAccess.h"
 #include "Utils.h"
 #include "VersionCheck.h"
@@ -15,11 +18,23 @@
 #include <iostream>
 #include <set>
 #include <sstream>
+#include <utility>
 
 namespace NMC::Server {
 
     namespace {
 #include "APIRoutes_ExtractedCommon.inl"
+
+        // Set by the guard and read by the access log, both on the thread
+        // that answers the request. The log is skipped when the caller hangs
+        // up early, so a new request clears it (ensureRequestId), and it only
+        // counts together with the X-Request-ID that this puts in the answer.
+        thread_local bool callerLetThrough = false;
+
+        // The account of that caller, set and cleared the same way. A record
+        // of a change takes it from here: a second look at the token could
+        // wait for the central service and hold up the change.
+        thread_local std::string callerAccount;
 
         constexpr const char* SERVICE_ACCESS_NONE = "none";
         constexpr const char* SERVICE_ACCESS_REQUEST = "request";
@@ -488,6 +503,38 @@ namespace NMC::Server {
             return claimsAllowServiceAccess(claims, serviceKey, accessLevel);
         }
 
+        // The highest level the caller holds for the service, found with the
+        // same check that decides about the request.
+        std::string heldAccessLevel(const nlohmann::json& claims, const std::string& serviceKey) {
+            for (const char* level : {SERVICE_ACCESS_CONTROL, SERVICE_ACCESS_USE,
+                                      SERVICE_ACCESS_OBSERVE, SERVICE_ACCESS_REQUEST}) {
+                if (claimsAllowRequirement(claims, serviceKey, level)) {
+                    return level;
+                }
+            }
+            return SERVICE_ACCESS_NONE;
+        }
+
+        void logRefusedRequest(const nlohmann::json& claims,
+                               const httplib::Request& req,
+                               const RouteAccess::Requirement& requirement) {
+            static RefusedRequestLog refusedRequests;
+            const auto line = refusedRequests.lineFor(
+                    {
+                            firstStringValue(claims, {"user"}, "unknown"),
+                            req.method,
+                            requirement.pattern,
+                            requirement.serviceKey,
+                            requirement.accessLevel,
+                            heldAccessLevel(claims, requirement.serviceKey)
+                    },
+                    std::chrono::steady_clock::now()
+            );
+            if (line) {
+                std::cerr << *line + "\n" << std::flush;
+            }
+        }
+
         // Every route's requirement comes from the explicit table in
         // RouteAccess.cpp (G5). In the NMC_AUTHZ_TIGHTENED_ROUTES=warn
         // rollout phase, a caller that only holds the level a raised route
@@ -504,13 +551,14 @@ namespace NMC::Server {
             if (!requirement.legacyAccessLevel.empty()
                 && RouteAccess::tightenedRoutesWarnOnly()
                 && claimsAllowRequirement(claims, requirement.serviceKey, requirement.legacyAccessLevel)) {
-                std::cerr << "[WARN] authz: " << firstStringValue(claims, {"user"}, "unknown")
-                          << " holds " << requirement.serviceKey << ":" << requirement.legacyAccessLevel
-                          << " but " << req.method << " " << req.path << " now needs "
-                          << requirement.serviceKey << ":" << requirement.accessLevel
-                          << "; allowed because NMC_AUTHZ_TIGHTENED_ROUTES=warn" << std::endl;
+                std::cerr << "[WARN] authz: " + onOneLine(firstStringValue(claims, {"user"}, "unknown"))
+                             + " holds " + requirement.serviceKey + ":" + requirement.legacyAccessLevel
+                             + " but " + req.method + " " + onOneLine(req.path) + " now needs "
+                             + requirement.serviceKey + ":" + requirement.accessLevel
+                             + "; allowed because NMC_AUTHZ_TIGHTENED_ROUTES=warn\n" << std::flush;
                 return true;
             }
+            logRefusedRequest(claims, req, requirement);
             return false;
         }
 
@@ -532,19 +580,30 @@ namespace NMC::Server {
                 ? req.get_header_value("X-Request-ID")
                 : res.get_header_value("X-Request-ID");
 
-        std::cout << "[" << req.method << "] " << req.path;
+        const bool letThrough = std::exchange(callerLetThrough, false) && res.has_header("X-Request-ID");
+
+        // The path and the headers arrive decoded, so they can hold a line
+        // break. The body is not written, only what requestBodySummary says.
+        std::string line = "[" + req.method + "] " + onOneLine(req.path);
         if (!requestId.empty()) {
-            std::cout << " request_id=" << requestId;
+            line += " request_id=" + onOneLine(requestId);
         }
-        if (!req.body.empty() && shouldLogBody(req.path)) {
-            std::cout << " Body: " << redactBody(req.body);
-        } else if (!req.body.empty()) {
-            std::cout << " Body: [redacted]";
-        }
-        std::cout << std::endl;
+        line += requestBodySummary(req.path, req.body, letThrough) + "\n";
+        // In one piece, or another thread's line can get in between.
+        std::cout << line << std::flush;
+    }
+
+    void APIRoutes::markCallerLetThrough() const {
+        callerLetThrough = true;
+    }
+
+    std::string APIRoutes::requestActor() const {
+        return callerAccount.empty() ? "authenticated-client" : onOneLine(callerAccount.substr(0, 160));
     }
 
     void APIRoutes::ensureRequestId(const httplib::Request& req, httplib::Response& res) const {
+        callerLetThrough = false;
+        callerAccount.clear();
         const std::string existing = req.get_header_value("X-Request-ID");
         if (!existing.empty()) {
             res.set_header("X-Request-ID", existing);
@@ -883,6 +942,7 @@ namespace NMC::Server {
                     sendErrorResponse(res, 403, "Forbidden.");
                     return false;
                 }
+                callerAccount = "nmc-static-admin-service-token";
                 return true;
             }
             nlohmann::json claims;
@@ -892,6 +952,7 @@ namespace NMC::Server {
                     sendErrorResponse(res, 403, "Forbidden.");
                     return false;
                 }
+                callerAccount = firstStringValue(claims, {"user", "sub"}, "authenticated-user");
                 return true;
             }
             if (validation == CentralAuthValidationStatus::unavailable) {
@@ -935,44 +996,12 @@ namespace NMC::Server {
                 sendErrorResponse(res, 403, "Forbidden.");
                 return false;
             }
+            callerAccount = firstStringValue(claims, {"preferred_username", "sub"}, "authenticated-oidc-client");
             return true;
         }
 
         sendErrorResponse(res, 500, "Unsupported authentication mode.");
         return false;
-    }
-
-    bool APIRoutes::shouldLogBody(const std::string& path) const {
-        // Redact known sensitive endpoints (keys, scripts, credentials, provisioning).
-        const std::vector<std::string> redactedPrefixes = {
-                "/ssh/create",
-                "/vm/create",
-                "/providers/compute/instances/create",
-                "/model/upload",
-                "/connections/make",
-                "/auth/login",
-                "/openshift/clusters/request",
-                "/openstack/clusters/request",
-                "/proxmox/clusters/request",
-                "/node/recruit",
-                "/devices/controllers/event-subscriptions",
-                "/devices/controllers/actions",
-                "/github/actions/dispatch",
-                "/services/health/monitoring/auth/login"
-        };
-        for (const auto& prefix : redactedPrefixes) {
-            if (path.rfind(prefix, 0) == 0) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    std::string APIRoutes::redactBody(const std::string& body) const {
-        if (body.size() <= maxLogBodyBytes) {
-            return body;
-        }
-        return body.substr(0, maxLogBodyBytes) + "...(truncated)";
     }
 
     void APIRoutes::handleServerVersion(const httplib::Request& req, httplib::Response& res) {

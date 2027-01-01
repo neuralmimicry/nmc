@@ -1,0 +1,4 @@
+/* Symbols of nmc_server that its shared libraries must not see; used in CMakeLists.txt.
+   The second pattern is the "already created" mark of each variable. The two belong together: with
+   only the first, a library that shares its marks would leave our copies empty. */
+{ local: _ZN4pqxx9type_name*; _ZGVN4pqxx9type_name*; };

@@ -151,8 +151,20 @@ run "$SERVER_BUILD_DIR/nmc_deploy_runs_test"
 log "verifying every API route has an explicit access rule (unit)"
 run "$SERVER_BUILD_DIR/nmc_route_access_test"
 
+log "verifying the log line for refused requests (unit)"
+run "$SERVER_BUILD_DIR/nmc_refused_request_log_test"
+
+log "verifying what the access log says about a request body (unit)"
+run "$SERVER_BUILD_DIR/nmc_request_body_summary_test"
+
+log "verifying which request fields go into the record of a change (unit)"
+run "$SERVER_BUILD_DIR/nmc_named_fields_test"
+
 log "running functional server authorisation integration test"
 run env NMC_SERVER_BIN="$SERVER_BIN" python3 tests/functional/server_authz_integration_test.py
+
+log "running Refiner scale route functional test"
+run env NMC_SERVER_BIN="$SERVER_BIN" python3 tests/functional/refiner_scale_test.py
 
 log "running Tracey discovery trust functional test"
 run env NMC_SERVER_BIN="$SERVER_BIN" python3 tests/functional/tracey_discovery_security_test.py

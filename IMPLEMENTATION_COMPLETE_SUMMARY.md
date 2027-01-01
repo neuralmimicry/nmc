@@ -41,18 +41,17 @@ The create handler can:
 ### 2. Lifecycle operations
 
 Implemented routes:
-- `POST /vcluster/pause/{id}`
-- `POST /vcluster/resume/{id}`
 - `POST /vcluster/backup/{id}`
 - `POST /vcluster/restore`
+
+Not supported yet (the routes answer with 501 and change nothing):
+- `POST /vcluster/pause/{id}`
+- `POST /vcluster/resume/{id}`
 - `POST /vcluster/upgrade/{id}`
 
 Behavior currently implemented:
-- pause stores the original replica count in annotations and scales the StatefulSet to zero
-- resume restores the stored replica count
 - backup stores config/metadata in a `ConfigMap` under the `vcluster-backups` namespace
 - restore recreates a vcluster from the saved config
-- upgrade patches the StatefulSet image and records previous-version metadata in annotations
 
 ### 3. Monitoring and configuration operations
 

@@ -215,6 +215,10 @@ int main(int argc, char* argv[]) {
     std::set_terminate(myTerminate);
 
     try {
+        // Before any thread, file or client exists: a refused start must have
+        // nothing to stop or to save.
+        NMC::Server::K8sHandlers::checkSettings();
+
         const char* authModeEnv = std::getenv("NMC_AUTH_MODE");
         const std::string authMode = authModeEnv ? std::string(authModeEnv) : "token";
         if (authMode == "off") {

@@ -78,6 +78,15 @@ namespace NMC {
         class K8sHandlers {
         public:
             /**
+             * @brief Throws std::invalid_argument for a setting that must end
+             * the start of the server.
+             *
+             * main() calls this before it starts anything, so that a refused
+             * start has no threads to stop and writes no state.
+             */
+            static void checkSettings();
+
+            /**
              * @brief Constructor for K8sHandlers.
              *
              * Initializes the K8sHandlers with Kubernetes API client configuration,
@@ -110,17 +119,25 @@ namespace NMC {
             void handleGetDeploymentRecoveryStatus(const httplib::Request& req, httplib::Response& res);
             /** Read bounded Kubernetes Events for Pods selected by one Deployment. */
             void handleGetDeploymentEvents(const httplib::Request& req, httplib::Response& res);
-            void handleRestartDeployment(const httplib::Request& req, httplib::Response& res);
+            // Called with the target and the values before and after once
+            // Kubernetes has accepted a change.
+            using ChangeCallback = std::function<void(const nlohmann::json&)>;
+            void handleRestartDeployment(const httplib::Request& req, httplib::Response& res,
+                                         const ChangeCallback& onAccepted);
             void handleGetDeploymentStatus(const httplib::Request& req, httplib::Response& res);
             void handleGetStatefulSetStatus(const httplib::Request& req, httplib::Response& res);
-            void handleRolloutDeploymentImage(const httplib::Request& req, httplib::Response& res);
+            void handleRolloutDeploymentImage(const httplib::Request& req, httplib::Response& res,
+                                              const ChangeCallback& onAccepted);
             void handleResumeK8sCluster(const httplib::Request& req, httplib::Response& res);
             void handleSuspendK8sCluster(const httplib::Request& req, httplib::Response& res);
             void handleGetRefinerStatus(const httplib::Request& req, httplib::Response& res);
             void handleGetWorkloadLogs(const httplib::Request& req, httplib::Response& res);
-            void handleScaleRefiner(const httplib::Request& req, httplib::Response& res);
-            void handleConfigureOctoBot(const httplib::Request& req, httplib::Response& res);
-            void handleConfigureAarnnFpvStorage(const httplib::Request& req, httplib::Response& res);
+            void handleScaleRefiner(const httplib::Request& req, httplib::Response& res,
+                                    const ChangeCallback& onAccepted);
+            void handleConfigureOctoBot(const httplib::Request& req, httplib::Response& res,
+                                        const ChangeCallback& onAccepted);
+            void handleConfigureAarnnFpvStorage(const httplib::Request& req, httplib::Response& res,
+                                                const ChangeCallback& onAccepted);
 
             // Vcluster management handlers
             void handleCreateVCluster(const httplib::Request& req, httplib::Response& res);
@@ -201,6 +218,11 @@ namespace NMC {
             bool imageRolloutEnabled{false};
             // OctoBot runtime policy changes have their own opt-in gate and workload label.
             bool octobotConfigurationEnabled{false};
+            // The one Deployment that the Refiner scale route may change, and
+            // the highest number of copies it accepts.
+            std::string refinerNamespace{"refiner"};
+            std::string refinerDeployment{"refiner"};
+            int refinerMaxReplicas{1};
             // The legacy direct-URL fallback intentionally lacks kubeconfig
             // credentials and must never be used for recovery writes.
             bool recoveryClientReady{false};
@@ -222,13 +244,31 @@ namespace NMC {
                 nlohmann::json body;
                 bool hasJsonBody{false};
                 bool ok() const { return status >= 200 && status < 300; }
+                /// True when Kubernetes accepted the call and answered with
+                /// this object. Use it where the object itself is the proof.
+                bool returned(const std::string& kind, const std::string& name) const;
+                /// The error for the caller, as in "X was not deleted: Kubernetes
+                /// refused it with status 403 (Forbidden)." Without a refusal
+                /// (no answer, or an unexpected one) it says that the outcome is
+                /// not known. It never repeats Kubernetes' free text.
+                std::string failure(const std::string& subject, const std::string& participle) const;
+                /// The status for the caller: the one from Kubernetes for a
+                /// refusal, but 502 for no answer, for an unexpected one and
+                /// for a 401, which concerns this server's own access.
+                int errorStatus() const;
             };
             /// Runs @p call with a fresh generic client and frees both the
-            /// client and the returned string on every path.
+            /// client and the returned string on every path. Every call that
+            /// creates, changes or deletes something goes through here; see
+            /// tests/contracts/kubernetes_write_calls_contract_test.py.
             K8sCallResult callGeneric(const std::string& group,
                                       const std::string& version,
                                       const std::string& plural,
                                       const std::function<char*(genericClient_t*)>& call);
+            /// Drops the last answer of the shared client. After a 401 the
+            /// client keeps the body and would put it in front of the next
+            /// answer; without an answer it keeps the status of the call before.
+            void clearLastAnswer();
             /// A vcluster found by locateVCluster.
             struct LocatedVCluster {
                 std::string namespaceName;

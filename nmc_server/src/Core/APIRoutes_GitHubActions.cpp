@@ -397,30 +397,6 @@ namespace NMC::Server {
         });
     }
 
-    std::string APIRoutes::githubActionsActor(const httplib::Request& req) const {
-        auto cleanActor = [](std::string actor) {
-            if (actor.size() > 160) actor.resize(160);
-            for (char& character : actor) {
-                const auto value = static_cast<unsigned char>(character);
-                if (value < 0x20 || value == 0x7f) character = '_';
-            }
-            return actor.empty() ? std::string("authenticated-client") : actor;
-        };
-        const std::string token = extractAuthToken(req);
-        if (matchesStaticToken(token)) return "nmc-static-admin-service-token";
-        Json claims;
-        if (validateCentralAuthToken(token, &claims) == CentralAuthValidationStatus::authenticated) {
-            return cleanActor(claims.value("user", claims.value("sub", std::string("authenticated-user"))));
-        }
-        if (oidcValidator) {
-            std::string error;
-            if (oidcValidator->validateToken(token, error, &claims)) {
-                return cleanActor(claims.value("preferred_username", claims.value("sub", std::string("authenticated-oidc-client"))));
-            }
-        }
-        return "authenticated-client";
-    }
-
     void APIRoutes::handleGitHubActionsWorkflow(const httplib::Request& req, httplib::Response& res) {
         const GithubConfig config = githubConfig();
         if (!validConfig(config)) return sendGithubError(res, 503, "GitHub Actions control is not configured with a repository-scoped credential.");
@@ -481,7 +457,7 @@ namespace NMC::Server {
         Json record = {{"task_id", taskId}, {"workspace_id", workspaceId}, {"source_sha", sourceSha},
                        {"source_tree", sourceTree}, {"workflow_id", workflow},
                        {"state", "dispatching"}, {"request_id", req.get_header_value("X-Request-ID")},
-                       {"actor", githubActionsActor(req)}, {"created_epoch_ms", nowEpochMs()},
+                       {"actor", requestActor()}, {"created_epoch_ms", nowEpochMs()},
                        {"updated_epoch_ms", nowEpochMs()}};
         record[imageBuild ? "package_version" : "task_kind"] = imageBuild ? packageVersion : taskKind;
         {

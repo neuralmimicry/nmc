@@ -3,6 +3,7 @@
 
 #include "APIRoutes.h"
 #include "K8sHandlers.h"
+#include "NamedFields.h"
 #include "VersionCheck.h"
 #include "Utils.h"
 
@@ -2150,6 +2151,35 @@ namespace NMC::Server {
         return true;
     }
 
+    void APIRoutes::proxyGailTradingChange(const httplib::Request& req, httplib::Response& res,
+                                           const std::string& operation) {
+        const bool answered = proxyGailTradingRequest(req, res, "/v1/trading/" + operation, "POST", req.body);
+        // Without an answer, 503 is only given before a connection is made
+        // (no address, or one that can't be used), so nothing was sent. Every
+        // failure from then on is a 502 and is recorded.
+        if (!answered && res.status == 503) {
+            return;
+        }
+        nlohmann::json change = namedFields(
+                req.body,
+                {
+                        // override
+                        "action", "exchange", "symbol", "amount_usd",
+                        // config
+                        "evaluation_interval_seconds", "micro_trade_max_usd", "micro_trade_min_usd",
+                        "max_open_positions", "fuzzy_confidence_threshold", "fuzzy_weight",
+                        "decision_roi_feedback_target_roi_pct", "decision_roi_feedback_max_signal_adjustment",
+                        "decision_roi_feedback_max_confidence_penalty", "decision_roi_feedback_max_confidence_boost",
+                        "target_exchanges", "target_currencies", "regime_overlay_excluded_assets"
+                },
+                {"reason"}
+        );
+        change["operation"] = operation;
+        // Null when no answer came: Gail may have applied the change.
+        change["upstream_status"] = answered ? nlohmann::json(res.status) : nlohmann::json();
+        recordChange({"gail-trading", "gail_trading", operation}, "trading", requestActor(), res, change);
+    }
+
     void APIRoutes::handleGailTradingOverview(const httplib::Request& req, httplib::Response& res) {
         int sharedLimit = -1;
         int historyLimit = 50;
@@ -2821,23 +2851,23 @@ namespace NMC::Server {
     }
 
     void APIRoutes::handleGailTradingSetConfig(const httplib::Request& req, httplib::Response& res) {
-        proxyGailTradingRequest(req, res, "/v1/trading/config", "POST", req.body);
+        proxyGailTradingChange(req, res, "config");
     }
 
     void APIRoutes::handleGailTradingPause(const httplib::Request& req, httplib::Response& res) {
-        proxyGailTradingRequest(req, res, "/v1/trading/pause", "POST", req.body);
+        proxyGailTradingChange(req, res, "pause");
     }
 
     void APIRoutes::handleGailTradingResume(const httplib::Request& req, httplib::Response& res) {
-        proxyGailTradingRequest(req, res, "/v1/trading/resume", "POST", req.body);
+        proxyGailTradingChange(req, res, "resume");
     }
 
     void APIRoutes::handleGailTradingOverride(const httplib::Request& req, httplib::Response& res) {
-        proxyGailTradingRequest(req, res, "/v1/trading/override", "POST", req.body);
+        proxyGailTradingChange(req, res, "override");
     }
 
     void APIRoutes::handleGailTradingEvaluate(const httplib::Request& req, httplib::Response& res) {
-        proxyGailTradingRequest(req, res, "/v1/trading/evaluate", "POST", req.body);
+        proxyGailTradingChange(req, res, "evaluate");
     }
 
     void APIRoutes::handleGailApiIssues(const httplib::Request& req, httplib::Response& res) {

@@ -32,8 +32,8 @@ Within the wider NeuralMimicry estate, Continuum is the `release` and `operate` 
 |---|---|---|
 | Connectivity | `connection`, `server`, `version` | Local connection profiles live in `~/.nmc/config.json`; selected commands also support a server-side connection registry via `--server`. |
 | Core resources | `bucket`, `ssh`, `vm`, `model` | CRUD-style resource endpoints exposed through the CLI and HTTP API. Several of these server-side resources are currently in-memory and non-persistent. |
-| Kubernetes | `k8s` | Cluster create/get/get-config/list/list-locations/health/resume/suspend, bounded Deployment status/logs (including explicitly selected init containers), gated image rollout and typed OctoBot runtime-policy reconciliation through the authenticated server API. |
-| Virtual clusters | `vcluster` | Create/delete/get/get-config/list plus pause/resume/backup/restore/upgrade/config-get/config-update/metrics/health/resources. Advanced create configuration exists on the server API via a `config` JSON payload; the CLI create command currently exposes `name` and optional `namespace`. |
+| Kubernetes | `k8s` | Cluster create/get/get-config/list/list-locations/health, bounded Deployment status/logs (including explicitly selected init containers), gated image rollout and typed OctoBot runtime-policy reconciliation through the authenticated server API. |
+| Virtual clusters | `vcluster` | Create/delete/get/get-config/list plus backup/restore/config-get/config-update/metrics/health/resources. Pause, resume and upgrade are not supported yet: the server answers with an error and changes nothing. The same holds for `k8s suspend` and `k8s resume`. Advanced create configuration exists on the server API via a `config` JSON payload; the CLI create command currently exposes `name` and optional `namespace`. |
 | Provider portals | `openshift`, `openstack`, `proxmox` | Capacity listing, cluster listing, cluster request, and polling status workflows against external portal APIs. |
 | Tracey | `tracey` | Heartbeat ingestion, fleet inventory, analytics, the adaptive plan/ramp/optimise/repeat loop, operator-selectable placement policies, CVE status, compromise assessment, per-agent assessment plan/report flows, rack views, agent telemetry, control, deep-dive diagnostics, debounced snapshot persistence, and optional PostgreSQL history storage. |
 | Node onboarding | `node recruit` | API mode through `POST /node/recruit` or direct SSH/SCP execution from the CLI host, with optional post-recruit Ansible auto-configuration. |
@@ -131,7 +131,7 @@ Global output formats currently implemented are:
 ./nmc_client/build/nmc vcluster create demo-uat --config-file ./vcluster-config.json
 ./nmc_client/build/nmc vcluster health demo
 ./nmc_client/build/nmc vcluster config-get demo
-./nmc_client/build/nmc vcluster upgrade demo --version 0.20.0
+./nmc_client/build/nmc vcluster backup demo --name demo-backup
 ```
 
 `vcluster-config.json` is a JSON object containing the advanced server-side vcluster configuration, such as placement, HA, ingress, security/RBAC, sync, monitoring, or Tracey metadata. The CLI validates the file locally, limits it to 1 MiB, and sends it as the nested `config` field without printing its contents.
@@ -214,7 +214,7 @@ returned as null. It does not require mutation-capable AARNN access.
 
 ./nmc_client/build/nmc refiner deploy --manifest ./refiner-k8s.yaml --namespace refiner
 ./nmc_client/build/nmc refiner status --namespace refiner
-./nmc_client/build/nmc refiner scale --replicas 3 --namespace refiner
+./nmc_client/build/nmc refiner scale --replicas 1 --namespace refiner --server
 ./nmc_client/build/nmc k8s logs --namespace octobot --deployment octobot --since-seconds 1200 --tail-lines 1000
 ./nmc_client/build/nmc k8s logs --namespace octobot --deployment octobot --container bootstrap-gail-authority --init-container --previous
 ```
@@ -252,6 +252,10 @@ The lightweight unauthenticated liveness route is `GET /health`.
 - Current server-side service gates are:
   - `continuum:observe` for read-only Continuum routes
   - `continuum:control` for every mutating Continuum route. This covers `/connections*`, `/node/recruit` and `/k8s/refiner/scale`, and since G5 also VM, Kubernetes cluster, bucket and SSH-key create/delete/lifecycle, `/model/upload`, the OpenShift/OpenStack/Proxmox cluster requests and `GET /k8s/get-config/` (a kubeconfig). Before G5 these needed only `continuum:use`.
+  - `POST /k8s/refiner/scale` changes one configured Deployment and no other. A request may leave out `namespace` and `deployment`; any other name is refused with 403. The settings are read at the start:
+    - `NMC_REFINER_NAMESPACE` and `NMC_REFINER_DEPLOYMENT` (both `refiner` by default). A blank value means the default.
+    - `NMC_REFINER_MAX_REPLICAS` (default `1`) is the highest number of replicas the route accepts; `0` stops Refiner. Raise it only for a Refiner that can run as several processes: its jobs and file stores expect one. The server does not start with a value that is not a whole number of at least 1.
+  - A request refused with 403 because the caller's level is too low is logged as `[WARN] authz refused: {...}`, with the account, method, route pattern, required level and held level. The path as sent, headers, tokens and bodies are not in that line. The same refusal is written at most once in 10 minutes; `left_out` in the next line says how many were not written. Search for it at the start of a line (`^\[WARN\] authz refused:`): an access log line can contain the same words, because it has the path as the caller sent it.
   - `NMC_AUTHZ_TIGHTENED_ROUTES=warn` is the G5 rollout phase. A caller holding only a raised route's old level is let through, and the server logs a `[WARN] authz:` line naming the user and route. The default, `enforce`, refuses them with 403.
   - `continuum:control` for `POST /hosts/maintenance/{start,abort,resume}`. The reads `GET /hosts/maintenance` and `/hosts/maintenance/status` need `continuum:observe`; see [docs/HOST_MAINTENANCE.md](docs/HOST_MAINTENANCE.md).
   - `tracey:observe` for Tracey read routes, `tracey:use` for heartbeat and assessment report ingest, and `tracey:control` for other Tracey mutations

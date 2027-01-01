@@ -48,19 +48,18 @@ Additional details:
 - guarded routes receive `X-Request-ID`
 - caller-supplied `X-Request-ID` values are preserved
 - `NMC_MAX_BODY_BYTES` limits request-body size
-- `NMC_LOG_BODY_BYTES` limits how much non-sensitive body content is written to logs
 
-### 2.3 Sensitive body redaction
+### 2.3 Request bodies in the access log
 
-Request bodies are intentionally not logged for these endpoint prefixes:
-- `/ssh/create`
-- `/vm/create`
-- `/model/upload`
-- `/connections/make`
-- `/openshift/clusters/request`
-- `/openstack/clusters/request`
-- `/proxmox/clusters/request`
-- `/node/recruit`
+The access log has one line per request. For a request with a body it gives the size in bytes and, when the caller was let through, the names of the top-level JSON fields:
+
+```
+[POST] /bucket/create request_id=req-1 size=61 fields=["location","name","type"]
+```
+
+- Values are not logged, for any route.
+- At most 20 names of at most 64 bytes are written, then `+N more`. A request that is refused, a sign-in, and a path the server does not have give the size only.
+- For `/aarnn/proxy/*` the method and path of the proxied request are added as `upstream="POST /api/..."`, without the query.
 
 ### 2.4 Secret handling
 
@@ -215,6 +214,26 @@ refused outright for an untrusted address. Responses are capped at
   - **No overlapping runs.** Unit restarts, apt and the reboot run under the host-wide lock the SwarmHPC wrapper uses (`flock -n`). A busy lock or a lost SSH session waits; it never starts a second run.
   - **No BMC.** Planned maintenance never issues a BMC power action. While a host is held, the server refuses power actions for it, and for any device its controller also manages (`423 host_under_maintenance`). Maintenance host ids must be inventory device ids.
 
+### 2.8 Records of changes
+
+The server records who changed what for these operations. Each record is one line in the server's log, `[<label>] {<JSON>}`, and also goes to the server's event store if PostgreSQL is configured.
+
+| Label | Route | Recorded besides `actor` and `request_id` |
+|---|---|---|
+| `refiner-scale` | `POST /k8s/refiner/scale` | target, `replicas_before`, `replicas_after` |
+| `image-rollout` | `POST /k8s/deployment/image-rollout` | target, container, `image_before`, `image_after`, rollout request id, change id |
+| `octobot-configuration` | `POST /k8s/octobot/configuration` | target, both settings before and after, configuration request id, change id |
+| `aarnn-fpv-storage` | `POST /k8s/aarnn/fpv-storage` | target, container, image and job folder before and after, storage request id, change id |
+| `deployment-restart` | `POST /k8s/deployment/restart` | target, recovery request id |
+| `tracey-control` | `POST /tracey/agents/{id}/control` | agent id, the control fields, `upstream_status` |
+| `gail-trading` | `POST /gail/trading/{config,pause,resume,override,evaluate}` | operation, the configuration or override fields, `upstream_status` |
+| `bucket` | `POST /bucket/create`, `DELETE /bucket/delete/{name}` | name, action |
+| `connection` | `POST /connections/make`, `POST /connections/select`, `DELETE /connections/{name}` | name, action |
+
+- A change of a Deployment is recorded when Kubernetes has accepted it. A request to a Tracey agent or to Gail is recorded whenever it was sent; `upstream_status` is the status of the answer, or `null` if none came.
+- The line is written before the caller gets the answer. The event store takes the record from a queue in its own thread, so a slow or missing database does not hold up a change or its answer.
+- Only named fields are recorded. A field that is free text, such as the reason of an override, is recorded by its length (`reason_length`), and fields with other names are only counted (`other_fields`).
+
 ## 3. Public Surfaces
 
 Public by design:
@@ -251,7 +270,6 @@ These controls are still required in deployment:
 - `NMC_CENTRAL_AUTH_MAX_INFLIGHT`: distinct tokens looked up at once before callers get 503 (default 32)
 - `NMC_DOCS_ENABLED`: enable/disable built-in docs routes
 - `NMC_MAX_BODY_BYTES`: request body size cap
-- `NMC_LOG_BODY_BYTES`: max logged body length before truncation
 - `NMC_RELEASE_CHECK_URL`: override release-check endpoint
 - HTTP worker pool and timeouts (see `docs/ARCHITECTURE.md`, "HTTP server concurrency"): `NMC_HTTP_THREADS`, `NMC_HTTP_MAX_QUEUED`, `NMC_HTTP_KEEPALIVE_TIMEOUT_SECONDS`, `NMC_HTTP_KEEPALIVE_MAX_REQUESTS`, `NMC_HTTP_READ_TIMEOUT_SECONDS`, `NMC_HTTP_WRITE_TIMEOUT_SECONDS`, `NMC_HTTP_DEFER_ACCEPT_SECONDS`, `NMC_HTTP_BULKHEADS_ENABLED`, `NMC_HTTP_BULKHEAD_WAIT_MS`, `NMC_HTTP_BULKHEAD_<DOMAIN>`
 - Compatibility aliases: `NM_AUTH_MODE`, `NM_AUTH_TOKEN`, and `NM_OIDC_*`
@@ -273,6 +291,8 @@ These controls are still required in deployment:
 - `KUBECONFIG` or `NMC_KUBECONFIG`
 - `NMC_K8S_API_URL`
 - `NMC_K8S_REQUEST_TIMEOUT_SECONDS`: deadline for all Kubernetes calls one handler makes on the shared client (default 20)
+- `NMC_REFINER_NAMESPACE`, `NMC_REFINER_DEPLOYMENT`: the one Deployment that `POST /k8s/refiner/scale` may change (default `refiner` in `refiner`; blank means the default)
+- `NMC_REFINER_MAX_REPLICAS`: highest number of replicas that route accepts (default 1; the server does not start with a value that is not a whole number of at least 1)
 - `NMC_OSHIFT_API_URL`
 - `NMC_OPENSTACK_API_URL`
 - `NMC_PROXMOX_API_URL`

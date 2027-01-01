@@ -5,7 +5,6 @@
 #include "K8sHandlers.h"
 #include "../Models/VClusterConfig.h"
 #include "Utils.h"
-#include <sstream>
 
 namespace NMC {
     namespace Server {
@@ -14,276 +13,16 @@ namespace NMC {
         // PAUSE VCLUSTER
         // ============================================================================
 
-        void K8sHandlers::handlePauseVCluster(const httplib::Request& req, httplib::Response& res) {
-            KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
-            try {
-                std::string id = extractClusterIdentifierFromRequest(req);
-                if (id.empty()) {
-                    return sendErrorResponse(res, 400, "Missing vcluster identifier.");
-                }
-
-                // Find the vcluster
-                genericClient_t *namespaceClient = getGenericClient("", "v1", "namespaces");
-                if (!namespaceClient) {
-                    return sendErrorResponse(res, 500, "Failed to create namespace client.");
-                }
-
-                char *ns_list_str = Generic_list(namespaceClient);
-                if (!ns_list_str) {
-                    genericClient_free(namespaceClient);
-                    return sendErrorResponse(res, 500, "Failed to list namespaces.");
-                }
-
-                auto ns_list = nlohmann::json::parse(ns_list_str);
-                free(ns_list_str);
-                genericClient_free(namespaceClient);
-
-                genericClient_t *stsClient = getGenericClient("apps", "v1", "statefulsets");
-                if (!stsClient) {
-                    return sendErrorResponse(res, 500, "Failed to create StatefulSet client.");
-                }
-
-                bool found = false;
-                std::string target_namespace;
-                std::string vcluster_name;
-                int current_replicas = 0;
-
-                // Find the vcluster StatefulSet
-                if (ns_list.contains("items") && ns_list["items"].is_array()) {
-                    for (const auto& ns : ns_list["items"]) {
-                        std::string ns_name = ns["metadata"].value("name", "");
-                        if (ns_name.find("vcluster") == std::string::npos) {
-                            continue;
-                        }
-
-                        char *sts_read_str = Generic_readNamespacedResource(
-                            stsClient,
-                            (char*)ns_name.c_str(),
-                            (char*)id.c_str()
-                        );
-
-                        if (sts_read_str) {
-                            auto sts = nlohmann::json::parse(sts_read_str);
-                            free(sts_read_str);
-
-                            auto labels = sts["metadata"].value("labels", nlohmann::json::object());
-                            if (labels.value("vcluster.loft.sh/managed-by", "") == "nmc-server") {
-                                target_namespace = ns_name;
-                                vcluster_name = sts["metadata"].value("name", "");
-                                current_replicas = sts["spec"].value("replicas", 1);
-                                found = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                if (!found) {
-                    genericClient_free(stsClient);
-                    return sendErrorResponse(res, 404, "VCluster '" + id + "' not found.");
-                }
-
-                // Check if already paused
-                if (current_replicas == 0) {
-                    genericClient_free(stsClient);
-                    Models::CloudResponse apiResponse;
-                    apiResponse.success = true;
-                    apiResponse.message = "VCluster '" + id + "' is already paused.";
-                    apiResponse.data = {{"status", "Paused"}};
-                    return sendJsonResponse(res, apiResponse);
-                }
-
-                // Create annotation to store original replica count
-                nlohmann::json patchObj = {
-                    {"metadata", {
-                        {"annotations", {
-                            {"vcluster.nmc/original-replicas", std::to_string(current_replicas)},
-                            {"vcluster.nmc/paused-at", std::to_string(std::time(nullptr))}
-                        }}
-                    }},
-                    {"spec", {
-                        {"replicas", 0}
-                    }}
-                };
-
-                // Patch the StatefulSet (scale to 0)
-                char *patch_result = Generic_patchNamespacedResource(
-                    stsClient,
-                    (char*)target_namespace.c_str(),
-                    (char*)vcluster_name.c_str(),
-                    (char*)patchObj.dump().c_str(),
-                    nullptr,  // queryParameters
-                    nullptr,  // headerParameters
-                    nullptr,  // formParameters
-                    nullptr,  // headerType
-                    nullptr   // contentType
-                );
-
-                if (!patch_result) {
-                    genericClient_free(stsClient);
-                    return sendErrorResponse(res, 500, "Failed to pause vcluster: " + std::to_string(apiClient->response_code));
-                }
-
-                free(patch_result);
-                genericClient_free(stsClient);
-
-                Models::CloudResponse apiResponse;
-                apiResponse.success = true;
-                apiResponse.message = "VCluster '" + id + "' paused successfully.";
-                apiResponse.data = {
-                    {"status", "Paused"},
-                    {"original_replicas", current_replicas},
-                    {"namespace", target_namespace}
-                };
-                sendJsonResponse(res, apiResponse);
-
-            } catch (const std::exception& e) {
-                sendErrorResponse(res, 500, "Server error: " + std::string(e.what()));
-            }
+        void K8sHandlers::handlePauseVCluster(const httplib::Request&, httplib::Response& res) {
+            sendErrorResponse(res, 501, "Pausing a vcluster is not supported yet; nothing was changed.");
         }
 
         // ============================================================================
         // RESUME VCLUSTER
         // ============================================================================
 
-        void K8sHandlers::handleResumeVCluster(const httplib::Request& req, httplib::Response& res) {
-            KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
-            try {
-                std::string id = extractClusterIdentifierFromRequest(req);
-                if (id.empty()) {
-                    return sendErrorResponse(res, 400, "Missing vcluster identifier.");
-                }
-
-                // Find the vcluster
-                genericClient_t *namespaceClient = getGenericClient("", "v1", "namespaces");
-                if (!namespaceClient) {
-                    return sendErrorResponse(res, 500, "Failed to create namespace client.");
-                }
-
-                char *ns_list_str = Generic_list(namespaceClient);
-                if (!ns_list_str) {
-                    genericClient_free(namespaceClient);
-                    return sendErrorResponse(res, 500, "Failed to list namespaces.");
-                }
-
-                auto ns_list = nlohmann::json::parse(ns_list_str);
-                free(ns_list_str);
-                genericClient_free(namespaceClient);
-
-                genericClient_t *stsClient = getGenericClient("apps", "v1", "statefulsets");
-                if (!stsClient) {
-                    return sendErrorResponse(res, 500, "Failed to create StatefulSet client.");
-                }
-
-                bool found = false;
-                std::string target_namespace;
-                std::string vcluster_name;
-                int original_replicas = 1;
-                int current_replicas = 0;
-
-                // Find the vcluster StatefulSet
-                if (ns_list.contains("items") && ns_list["items"].is_array()) {
-                    for (const auto& ns : ns_list["items"]) {
-                        std::string ns_name = ns["metadata"].value("name", "");
-                        if (ns_name.find("vcluster") == std::string::npos) {
-                            continue;
-                        }
-
-                        char *sts_read_str = Generic_readNamespacedResource(
-                            stsClient,
-                            (char*)ns_name.c_str(),
-                            (char*)id.c_str()
-                        );
-
-                        if (sts_read_str) {
-                            auto sts = nlohmann::json::parse(sts_read_str);
-                            free(sts_read_str);
-
-                            auto labels = sts["metadata"].value("labels", nlohmann::json::object());
-                            if (labels.value("vcluster.loft.sh/managed-by", "") == "nmc-server") {
-                                target_namespace = ns_name;
-                                vcluster_name = sts["metadata"].value("name", "");
-                                current_replicas = sts["spec"].value("replicas", 0);
-
-                                // Get original replica count from annotation
-                                auto annotations = sts["metadata"].value("annotations", nlohmann::json::object());
-                                std::string orig_str = annotations.value("vcluster.nmc/original-replicas", "1");
-                                try {
-                                    original_replicas = std::stoi(orig_str);
-                                } catch (...) {
-                                    original_replicas = 1;
-                                }
-
-                                found = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                if (!found) {
-                    genericClient_free(stsClient);
-                    return sendErrorResponse(res, 404, "VCluster '" + id + "' not found.");
-                }
-
-                // Check if already running
-                if (current_replicas > 0) {
-                    genericClient_free(stsClient);
-                    Models::CloudResponse apiResponse;
-                    apiResponse.success = true;
-                    apiResponse.message = "VCluster '" + id + "' is already running.";
-                    apiResponse.data = {
-                        {"status", "Running"},
-                        {"replicas", current_replicas}
-                    };
-                    return sendJsonResponse(res, apiResponse);
-                }
-
-                // Patch the StatefulSet (restore replicas)
-                nlohmann::json patchObj = {
-                    {"metadata", {
-                        {"annotations", {
-                            {"vcluster.nmc/resumed-at", std::to_string(std::time(nullptr))}
-                        }}
-                    }},
-                    {"spec", {
-                        {"replicas", original_replicas}
-                    }}
-                };
-
-                char *patch_result = Generic_patchNamespacedResource(
-                    stsClient,
-                    (char*)target_namespace.c_str(),
-                    (char*)vcluster_name.c_str(),
-                    (char*)patchObj.dump().c_str(),
-                    nullptr,  // queryParameters
-                    nullptr,  // headerParameters
-                    nullptr,  // formParameters
-                    nullptr,  // headerType
-                    nullptr   // contentType
-                );
-
-                if (!patch_result) {
-                    genericClient_free(stsClient);
-                    return sendErrorResponse(res, 500, "Failed to resume vcluster: " + std::to_string(apiClient->response_code));
-                }
-
-                free(patch_result);
-                genericClient_free(stsClient);
-
-                Models::CloudResponse apiResponse;
-                apiResponse.success = true;
-                apiResponse.message = "VCluster '" + id + "' resumed successfully.";
-                apiResponse.data = {
-                    {"status", "Resuming"},
-                    {"replicas", original_replicas},
-                    {"namespace", target_namespace}
-                };
-                sendJsonResponse(res, apiResponse);
-
-            } catch (const std::exception& e) {
-                sendErrorResponse(res, 500, "Server error: " + std::string(e.what()));
-            }
+        void K8sHandlers::handleResumeVCluster(const httplib::Request&, httplib::Response& res) {
+            sendErrorResponse(res, 501, "Resuming a vcluster is not supported yet; nothing was changed.");
         }
 
         // ============================================================================
@@ -356,39 +95,31 @@ namespace NMC {
                     }}
                 };
 
-                // Create backup namespace if it doesn't exist
-                nlohmann::json backupNsObj = {
+                // Create the backup namespace if it does not exist (409: it does)
+                const std::string backupNsBody = nlohmann::json{
                     {"apiVersion", "v1"},
                     {"kind", "Namespace"},
                     {"metadata", {{"name", "vcluster-backups"}}}
-                };
-
-                genericClient_t *nsClient = getGenericClient("", "v1", "namespaces");
-                if (nsClient) {
-                    char *ns_result = Generic_createResource(nsClient, (char*)backupNsObj.dump().c_str());
-                    if (ns_result) free(ns_result);
-                    genericClient_free(nsClient);
+                }.dump();
+                const auto backupNs = callGeneric("", "v1", "namespaces", [&](genericClient_t* client) {
+                    return Generic_createResource(client, backupNsBody.c_str());
+                });
+                if (!backupNs.ok() && backupNs.status != 409) {
+                    return sendErrorResponse(res, backupNs.errorStatus(),
+                                             "VCluster '" + id + "' was not backed up. "
+                                                     + backupNs.failure("Namespace 'vcluster-backups'", "created"));
                 }
 
-                // Create backup ConfigMap
-                genericClient_t *cmClient = getGenericClient("", "v1", "configmaps");
-                if (!cmClient) {
-                    return sendErrorResponse(res, 500, "Failed to create ConfigMap client.");
+                // The backup exists only when the answer holds it as it was sent.
+                const std::string configMapBody = configMapObj.dump();
+                const auto stored = callGeneric("", "v1", "configmaps", [&](genericClient_t* client) {
+                    return Generic_createNamespacedResource(client, "vcluster-backups", configMapBody.c_str());
+                });
+                if (!stored.returned("ConfigMap", backup_name)
+                        || stored.body.value("data", nlohmann::json()) != configMapObj["data"]) {
+                    return sendErrorResponse(res, stored.errorStatus(),
+                                             stored.failure("VCluster '" + id + "'", "backed up as '" + backup_name + "'"));
                 }
-
-                char *cm_result = Generic_createNamespacedResource(
-                    cmClient,
-                    (char*)"vcluster-backups",
-                    (char*)configMapObj.dump().c_str()
-                );
-
-                if (!cm_result) {
-                    genericClient_free(cmClient);
-                    return sendErrorResponse(res, 500, "Failed to create backup: " + std::to_string(apiClient->response_code));
-                }
-
-                free(cm_result);
-                genericClient_free(cmClient);
 
                 // TODO: In production, also snapshot PVCs using VolumeSnapshot API
 
@@ -496,155 +227,8 @@ namespace NMC {
         // UPGRADE VCLUSTER
         // ============================================================================
 
-        void K8sHandlers::handleUpgradeVCluster(const httplib::Request& req, httplib::Response& res) {
-            KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
-            try {
-                std::string id = extractClusterIdentifierFromRequest(req);
-                if (id.empty()) {
-                    return sendErrorResponse(res, 400, "Missing vcluster identifier.");
-                }
-
-                auto json_body = nlohmann::json::parse(req.body);
-                std::string new_version = json_body.value("version", "");
-
-                if (new_version.empty()) {
-                    return sendErrorResponse(res, 400, "Missing required parameter: version.");
-                }
-
-                // Find the vcluster StatefulSet
-                genericClient_t *namespaceClient = getGenericClient("", "v1", "namespaces");
-                if (!namespaceClient) {
-                    return sendErrorResponse(res, 500, "Failed to create namespace client.");
-                }
-
-                char *ns_list_str = Generic_list(namespaceClient);
-                if (!ns_list_str) {
-                    genericClient_free(namespaceClient);
-                    return sendErrorResponse(res, 500, "Failed to list namespaces.");
-                }
-
-                auto ns_list = nlohmann::json::parse(ns_list_str);
-                free(ns_list_str);
-                genericClient_free(namespaceClient);
-
-                genericClient_t *stsClient = getGenericClient("apps", "v1", "statefulsets");
-                if (!stsClient) {
-                    return sendErrorResponse(res, 500, "Failed to create StatefulSet client.");
-                }
-
-                bool found = false;
-                std::string target_namespace;
-                std::string vcluster_name;
-                std::string current_image;
-
-                // Find the vcluster
-                if (ns_list.contains("items") && ns_list["items"].is_array()) {
-                    for (const auto& ns : ns_list["items"]) {
-                        std::string ns_name = ns["metadata"].value("name", "");
-                        if (ns_name.find("vcluster") == std::string::npos) {
-                            continue;
-                        }
-
-                        char *sts_read_str = Generic_readNamespacedResource(
-                            stsClient,
-                            (char*)ns_name.c_str(),
-                            (char*)id.c_str()
-                        );
-
-                        if (sts_read_str) {
-                            auto sts = nlohmann::json::parse(sts_read_str);
-                            free(sts_read_str);
-
-                            auto labels = sts["metadata"].value("labels", nlohmann::json::object());
-                            if (labels.value("vcluster.loft.sh/managed-by", "") == "nmc-server") {
-                                target_namespace = ns_name;
-                                vcluster_name = sts["metadata"].value("name", "");
-
-                                // Get current image
-                                if (sts.contains("spec") && sts["spec"].contains("template") &&
-                                    sts["spec"]["template"].contains("spec") &&
-                                    sts["spec"]["template"]["spec"].contains("containers") &&
-                                    sts["spec"]["template"]["spec"]["containers"].is_array() &&
-                                    !sts["spec"]["template"]["spec"]["containers"].empty()) {
-                                    current_image = sts["spec"]["template"]["spec"]["containers"][0].value("image", "");
-                                }
-
-                                found = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                if (!found) {
-                    genericClient_free(stsClient);
-                    return sendErrorResponse(res, 404, "VCluster '" + id + "' not found.");
-                }
-
-                // Build new image tag
-                std::string base_image = "ghcr.io/loft-sh/vcluster";
-                if (current_image.find(":") != std::string::npos) {
-                    base_image = current_image.substr(0, current_image.find_last_of(":"));
-                }
-                std::string new_image = base_image + ":" + new_version;
-
-                // Patch the StatefulSet with new image
-                nlohmann::json patchObj = {
-                    {"metadata", {
-                        {"annotations", {
-                            {"vcluster.nmc/upgraded-at", std::to_string(std::time(nullptr))},
-                            {"vcluster.nmc/previous-version", current_image}
-                        }}
-                    }},
-                    {"spec", {
-                        {"template", {
-                            {"spec", {
-                                {"containers", nlohmann::json::array({
-                                    {
-                                        {"name", "vcluster"},
-                                        {"image", new_image}
-                                    }
-                                })}
-                            }}
-                        }}
-                    }}
-                };
-
-                char *patch_result = Generic_patchNamespacedResource(
-                    stsClient,
-                    (char*)target_namespace.c_str(),
-                    (char*)vcluster_name.c_str(),
-                    (char*)patchObj.dump().c_str(),
-                    nullptr,  // queryParameters
-                    nullptr,  // headerParameters
-                    nullptr,  // formParameters
-                    nullptr,  // headerType
-                    nullptr   // contentType
-                );
-
-                if (!patch_result) {
-                    genericClient_free(stsClient);
-                    return sendErrorResponse(res, 500, "Failed to upgrade vcluster: " + std::to_string(apiClient->response_code));
-                }
-
-                free(patch_result);
-                genericClient_free(stsClient);
-
-                Models::CloudResponse apiResponse;
-                apiResponse.success = true;
-                apiResponse.message = "VCluster '" + id + "' upgrade initiated to version " + new_version + ".";
-                apiResponse.data = {
-                    {"status", "Upgrading"},
-                    {"previous_image", current_image},
-                    {"new_image", new_image},
-                    {"new_version", new_version},
-                    {"namespace", target_namespace}
-                };
-                sendJsonResponse(res, apiResponse);
-
-            } catch (const std::exception& e) {
-                sendErrorResponse(res, 500, "Server error: " + std::string(e.what()));
-            }
+        void K8sHandlers::handleUpgradeVCluster(const httplib::Request&, httplib::Response& res) {
+            sendErrorResponse(res, 501, "Upgrading a vcluster is not supported yet; nothing was changed.");
         }
 
     } // namespace Server

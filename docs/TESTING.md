@@ -43,9 +43,11 @@ Current tests:
   - verifies missing or mismatched agent identities fail closed before telemetry is stored
 - `node_recruit_capacity_contract_test.py`
   - ensures recruited-node capacity and Tracey metadata remain represented in the node recruitment flow
+- `change_record_account_contract_test.py`
+  - Follows each use of `requestActor()` back to its routes: every one has the guard as its first statement and answers on the same thread, so a record can't have the account of another request.
 - `server_safety_contract_test.py`
   - ensures guarded routes use the shared request guard
-  - ensures sensitive endpoint prefixes remain excluded from body logging
+  - ensures no log statement of the server writes a request body
 
 ### 2.2 Functional CLI tests
 
@@ -100,6 +102,9 @@ This harness starts a real `nmc_server` process, points it at local mock HTTP de
 
 ### 2.3.3 Planned host maintenance tests
 
+- `tests/unit/refused_request_log_test.cpp` (CMake target `nmc_refused_request_log_test`) checks the log line for a refused request: its fields, one line for repeats within 10 minutes, and that a name with a line break stays on one line. `test_refused_requests_are_logged` in `server_authz_integration_test.py` checks the same against the running server.
+- `tests/unit/request_body_summary_test.cpp` (CMake target `nmc_request_body_summary_test`) checks what the access log says about a request body: the size, the field names with their limits, and never a value. `test_access_log_has_no_body_values` in `server_authz_integration_test.py` checks the same against the running server.
+- `tests/unit/named_fields_test.cpp` (CMake target `nmc_named_fields_test`) checks which request fields go into the record of a change: named fields only, and the length of a text instead of the text. `server_authz_integration_test.py` checks the records of image rollouts, OctoBot settings, FPV storage, Deployment restarts, Tracey control, Gail trading, buckets and connections against the running server, and that a refused change gives none.
 - `tests/unit/host_maintenance_test.cpp` (CMake target `nmc_host_maintenance_test`) drives the maintenance state machine with fake scheduler, host and AARNN ports and a simulated clock. It never reaches a host. It covers:
   - the reboot happy path and the order of cordon, drain, reboot, health, undrain and release
   - drain timeout leading to rollback

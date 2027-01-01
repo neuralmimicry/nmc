@@ -15,7 +15,10 @@ The tests prove that:
   creates a Role without wildcard rules or RBAC access, reports a failed
   step as an error and rolls the namespace back;
 - get-config needs control and returns the decoded kubeconfig;
-- path identifiers that are not DNS-1123 labels are refused.
+- path identifiers that are not DNS-1123 labels are refused;
+- backup and delete report a request that Kubernetes refuses as an error, and
+  a refused delete can be repeated;
+- routes that are not supported yet say so and send nothing.
 """
 
 from __future__ import annotations
@@ -76,6 +79,7 @@ class MockKubernetes:
         }
         self.statefulsets = {("vcluster-target", "demo")}
         self.fail_roles_with: int | None = None
+        self.answers: dict[tuple[str, str], tuple[int, Any]] = {}  # fixed answers by method and path
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -88,6 +92,9 @@ class MockKubernetes:
                     return raw.decode("utf-8", "replace")
 
             def _send(self, status: int, payload: Any) -> None:
+                if status == 0:  # drop the connection without an answer
+                    self.close_connection = True
+                    return
                 body = json.dumps(payload).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
@@ -113,6 +120,9 @@ class MockKubernetes:
 
             def do_PUT(self) -> None:  # noqa: N802
                 self._handle("PUT")
+
+            def do_PATCH(self) -> None:  # noqa: N802
+                self._handle("PATCH")
 
             def do_DELETE(self) -> None:  # noqa: N802
                 self._handle("DELETE")
@@ -149,6 +159,8 @@ class MockKubernetes:
             return (200, identity) if identity else (401, {"authenticated": False})
         parts = [part for part in path.split("/") if part]
         with self.lock:
+            if (method, path) in self.answers:
+                return self.answers[(method, path)]
             if path == "/api/v1/namespaces" and method == "GET":
                 return 200, {"kind": "NamespaceList", "items": [
                     {"metadata": {"name": name, "labels": labels}} for name, labels in self.namespaces.items()
@@ -388,6 +400,98 @@ def run(server: Server, kube: MockKubernetes) -> None:
         check("rbac.authorization.k8s.io" not in rule["apiGroups"], f"Role grants RBAC access: {rule}")
 
 
+def refusal(status: int, reason: str) -> tuple[int, Any]:
+    return status, {"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure",
+                    "message": "free text of the Kubernetes API", "reason": reason, "code": status}
+
+
+def run_refusals(server: Server, kube: MockKubernetes) -> None:
+    """Uses the vcluster "good" that run() created."""
+    def call(method: str, path: str, payload: Any | None = None) -> tuple[int, Any]:
+        kube.clear()
+        return server.call(method, path, token="continuum-control-token", payload=payload)
+
+    def refused(result: tuple[int, Any], status: int, *texts: str) -> None:
+        check(result[0] == status and result[1].get("success") is False, f"expected {status}: {result}")
+        check(all(text in result[1]["message"] for text in texts), f"expected {texts}: {result}")
+        check("free text" not in json.dumps(result[1]), f"the answer repeats Kubernetes' text: {result}")
+
+    def writes() -> list[tuple[str, str]]:
+        return [record[:2] for record in kube.snapshot() if record[0] != "GET"]
+
+    # A backup exists only when the answer of the API that stored it says so.
+    backup = ("POST", "/vcluster/backup/good", {"backup_name": "first"})
+    namespaces, config_maps = "/api/v1/namespaces", "/api/v1/namespaces/vcluster-backups/configmaps"
+    kube.answers = {("POST", namespaces): refusal(403, "Forbidden")}
+    refused(call(*backup), 403, "was not backed up", "'vcluster-backups' was not created", "403 (Forbidden)")
+    check(writes() == [("POST", namespaces)], f"the backup went on without its namespace: {writes()}")
+    no, unknown = "'good' was not backed up as 'first': ", "not known whether VCluster 'good' was backed up as 'first': "
+    for answer, status, text in (
+        (refusal(403, "Forbidden"), 403, no + "Kubernetes refused it with status 403 (Forbidden)."),
+        (refusal(409, "AlreadyExists"), 409, no + "Kubernetes refused it with status 409 (AlreadyExists)."),
+        (refusal(401, "Unauthorized"), 502, no + "Kubernetes refused it with status 401"),
+        (refusal(201, "Created"), 502, unknown + "Kubernetes answered with status 201"),
+        ((201, {"kind": "ConfigMap", "metadata": {"name": "first"}, "data": {}}), 502, unknown),
+        ((0, None), 502, unknown + "Kubernetes gave no answer."),
+    ):
+        kube.answers = {("POST", config_maps): answer}
+        refused(call(*backup), status, text)
+    kube.answers = {}
+    status, payload = call(*backup)
+    check(status == 200 and "backed up successfully" in payload["message"], f"backup should succeed: {status} {payload}")
+    stored = [r[2] for r in kube.snapshot() if r[:2] == ("POST", config_maps)]
+    check(len(stored) == 1 and "backup.json" in stored[0]["data"], f"the backup was not stored: {stored}")
+
+    # A refused delete changes nothing and can be repeated.
+    namespace = "/api/v1/namespaces/vcluster-good"
+    for answer, status, text in (
+        (refusal(403, "Forbidden"), 403, "(namespace 'vcluster-good') was not deleted: Kubernetes refused it"),
+        ((0, None), 502, "not known whether VCluster 'good' (namespace 'vcluster-good') was deleted"),
+    ):
+        kube.answers = {("DELETE", namespace): answer}
+        refused(call("DELETE", "/vcluster/delete/good"), status, text)
+        check(set(writes()) == {("DELETE", namespace)}, f"something else was changed: {writes()}")
+        check(call("GET", "/vcluster/config/good")[0] == 200, "NMC forgot the vcluster after a failed delete")
+    kube.answers = {}
+    status, payload = call("DELETE", "/vcluster/delete/good")
+    check(status == 200 and payload["success"] is True, f"the second delete should succeed: {status} {payload}")
+    check(call("GET", "/vcluster/config/good")[0] == 404, "NMC kept a deleted vcluster")
+
+    # The same for cluster entries. This count is the one place that shows NMC's own entries.
+    entries = "/apis/aarnn.network/v1/namespaces/default/k8sclusters"
+    create = ("POST", "/k8s/create", {"name": "entry", "region": "somewhere", "tracey": {"agent_id": "agent"}})
+
+    def known() -> tuple[int, int]:
+        status, payload = server.call("GET", "/tracey/adaptive")
+        check(status == 200, f"no count of the entries: {status} {payload}")
+        count = payload["data"]["infrastructure"]
+        return count["k8s_clusters"], count["tracey_requirements"]
+
+    before = known()
+    with_entry = (before[0] + 1, before[1] + 1)
+    kube.answers = {("POST", entries): refusal(404, "NotFound")}
+    refused(call(*create), 404, "was not created", "404 (NotFound)")
+    check(known() == before, "NMC keeps an entry for a cluster that was not created")
+    kube.answers = {}
+    status, payload = call(*create)
+    check(status == 200, f"create should succeed: {status} {payload}")
+    check(known() == with_entry, "NMC has no entry for the created cluster")
+    kube.answers = {("DELETE", entries + "/entry"): refusal(403, "Forbidden")}
+    refused(call("DELETE", "/k8s/delete/entry"), 403, "was not deleted", "403 (Forbidden)")
+    check(known() == with_entry, "NMC forgot the cluster after a refused delete")
+    kube.answers = {}
+    status, payload = call("DELETE", "/k8s/delete/entry")
+    check(status == 200, f"the second delete should succeed: {status} {payload}")
+    check(known() == before, "NMC keeps an entry for a deleted cluster")
+
+    # Not supported yet: an error, and nothing is sent.
+    for path in ("/vcluster/pause/demo", "/vcluster/resume/demo", "/vcluster/upgrade/demo",
+                 "/k8s/suspend/entry", "/k8s/resume/entry"):
+        refused(call("POST", path, {"version": "1.0.0"}), 501, "not supported yet; nothing was changed")
+        sent = [record[:2] for record in kube.snapshot() if record[1] != "/api/session"]
+        check(sent == [], f"{path} sent {sent}")
+
+
 def main() -> int:
     if not NMC_SERVER_BIN.exists():
         print(f"[vcluster-safety-test] nmc_server binary not found at {NMC_SERVER_BIN}", file=sys.stderr)
@@ -397,6 +501,7 @@ def main() -> int:
     try:
         server.start()
         run(server, kube)
+        run_refusals(server, kube)
     except Exception:
         print(server.log_path.read_text(errors="replace")[-4000:], file=sys.stderr)
         raise

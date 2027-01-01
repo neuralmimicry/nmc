@@ -74,7 +74,7 @@ Public routes:
 1. `nmc k8s *` commands call `/k8s/*` routes.
 2. `K8sHandlers` reads cluster state through the Kubernetes C client.
 3. `k8s health` maps to `/k8s/healthz`.
-4. `k8s suspend` and `k8s resume` drive server-side lifecycle operations.
+4. `k8s suspend` and `k8s resume` are not supported yet: the routes answer with 501 and change nothing.
 5. `k8s get-config` retrieves kubeconfig material for a cluster.
 6. The read-only recovery preflight inspects one explicitly scoped Deployment and its Pods and Nodes; `POST /k8s/deployment/restart` remains unavailable unless `NMC_RECOVERY_ENABLED=true` is explicitly configured, the request matches `NMC_K8S_CLUSTER_ID`, and every other live safety gate passes. The switch defaults off.
 
@@ -83,7 +83,7 @@ Public routes:
 Basic CLI workflow:
 1. `vcluster create` sends `name` and optional `namespace`; `--config-file PATH` additionally sends an advanced JSON object as the nested `config` payload (maximum 1 MiB).
 2. `vcluster list/get/get-config` inspect the created virtual cluster.
-3. Lifecycle commands (`pause`, `resume`, `backup`, `restore`, `upgrade`) operate over dedicated `/vcluster/*` routes.
+3. The lifecycle commands `backup` and `restore` use dedicated `/vcluster/*` routes. `pause`, `resume` and `upgrade` are not supported yet: their routes answer with 501 and change nothing.
 4. Monitoring/config commands (`config-get`, `config-update`, `metrics`, `health`, `resources`) query or update vcluster metadata.
 
 Server-side advanced workflow:
@@ -96,7 +96,7 @@ Server-side advanced workflow:
    - a Service
    - an optional Ingress
    - an optional PodDisruptionBudget
-4. `backup` writes the stored config into a `ConfigMap` in `vcluster-backups`.
+4. `backup` writes the stored config into a `ConfigMap` in `vcluster-backups`. It reports success only when Kubernetes returned the stored object.
 5. `restore` recreates a vcluster from that saved config.
 6. `config-update` replaces stored config metadata but does not fully hot-apply the change set to a running vcluster.
 
@@ -229,6 +229,8 @@ When `--auto-configure` is enabled:
 ### 8.2 Server-backed mode
 
 `refiner status --server` and `refiner scale --server` call dedicated `/k8s/refiner/*` routes instead of running local `kubectl`.
+
+The server scales only the configured Deployment, up to a configured number of replicas (`NMC_REFINER_NAMESPACE`, `NMC_REFINER_DEPLOYMENT` and `NMC_REFINER_MAX_REPLICAS`, see the [README](../README.md#authentication-and-configuration-notes)). By default that is one replica, because Refiner's jobs and file stores expect a single process. The answer reports the number of replicas that Kubernetes returned, and a change that Kubernetes refuses is an error. Each accepted change is recorded with the account, the target, and the numbers before and after (see [Records of changes](SECURITY.md#28-records-of-changes)).
 
 These routes are intentionally operational. They belong in Continuum because they manipulate deployed runtime state rather than deciding what code change should be made.
 

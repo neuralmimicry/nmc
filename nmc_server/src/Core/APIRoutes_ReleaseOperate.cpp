@@ -4,7 +4,62 @@
 #include "APIRoutes.h"
 #include "K8sHandlers.h"
 
+#include <chrono>
+#include <iostream>
+#include <string>
+
 namespace NMC::Server {
+
+    std::string APIRoutes::logChange(const std::string& label, const std::string& actor,
+                                     const httplib::Response& res, nlohmann::json change) const {
+        change["actor"] = actor;
+        const std::string requestId = res.get_header_value("X-Request-ID");
+        if (!requestId.empty() && requestId.size() <= 64) {
+            change["request_id"] = requestId;
+        }
+        // Both the log and the store get valid UTF-8 on one line.
+        const std::string record = change.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+        std::cout << "[" + label + "] " + record + "\n" << std::flush;
+        return record;
+    }
+
+    void APIRoutes::logRegistryChange(const std::string& entity, const std::string& name, const std::string& action,
+                                      const httplib::Response& res) const {
+        // The change is made already, so a failure here is only logged.
+        try {
+            logChange(entity, requestActor(), res, {{"action", action}, {entity, name.substr(0, 160)}});
+        } catch (const std::exception& error) {
+            std::cerr << "[WARN] " << entity << " change not logged: " << error.what() << std::endl;
+        }
+    }
+
+    void APIRoutes::recordChange(const ChangeKind& kind, const std::string& target, const std::string& actor,
+                                 const httplib::Response& res, nlohmann::json change) {
+        // The change is made already, so a failure here is only logged.
+        try {
+            const std::string record = logChange(kind.label, actor, res, std::move(change));
+            // Only queued here; the store's own thread writes to PostgreSQL.
+            recordServerStateEvent(
+                    kind.entityType,
+                    target,
+                    kind.action,
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch()).count(),
+                    nlohmann::json::parse(record)
+            );
+        } catch (const std::exception& error) {
+            std::cerr << "[WARN] " << kind.label << " event not recorded: " << error.what() << std::endl;
+        }
+    }
+
+    std::function<void(const nlohmann::json&)> APIRoutes::deploymentChangeRecorder(
+            const ChangeKind& kind, const httplib::Response& res) {
+        return [this, kind, actor = requestActor(), &res](const nlohmann::json& change) {
+            recordChange(kind,
+                         change.value("namespace", std::string{}) + "/" + change.value("deployment", std::string{}),
+                         actor, res, change);
+        };
+    }
 
     void APIRoutes::registerReleaseOperateRoutes(httplib::Server& svr, const APIRoutes::RouteGuard& guard) {
         svr.Get("/providers/compute", [this, guard](const httplib::Request& req, httplib::Response& res) {
@@ -50,19 +105,23 @@ namespace NMC::Server {
         });
         svr.Post("/k8s/deployment/image-rollout", [this, guard](const httplib::Request& req, httplib::Response& res) {
             if (!guard(req, res)) return;
-            k8sHandlers->handleRolloutDeploymentImage(req, res);
+            k8sHandlers->handleRolloutDeploymentImage(req, res, deploymentChangeRecorder(
+                    {"image-rollout", "deployment", "image_changed"}, res));
         });
         svr.Post("/k8s/octobot/configuration", [this, guard](const httplib::Request& req, httplib::Response& res) {
             if (!guard(req, res)) return;
-            k8sHandlers->handleConfigureOctoBot(req, res);
+            k8sHandlers->handleConfigureOctoBot(req, res, deploymentChangeRecorder(
+                    {"octobot-configuration", "deployment", "configured"}, res));
         });
         svr.Post("/k8s/aarnn/fpv-storage", [this, guard](const httplib::Request& req, httplib::Response& res) {
             if (!guard(req, res)) return;
-            k8sHandlers->handleConfigureAarnnFpvStorage(req, res);
+            k8sHandlers->handleConfigureAarnnFpvStorage(req, res, deploymentChangeRecorder(
+                    {"aarnn-fpv-storage", "deployment", "fpv_storage_changed"}, res));
         });
         svr.Post("/k8s/refiner/scale", [this, guard](const httplib::Request& req, httplib::Response& res) {
             if (!guard(req, res)) return;
-            k8sHandlers->handleScaleRefiner(req, res);
+            k8sHandlers->handleScaleRefiner(req, res, deploymentChangeRecorder(
+                    {"refiner-scale", "refiner_deployment", "scaled"}, res));
         });
 
         svr.Post("/vm/create", [this, guard](const httplib::Request& req, httplib::Response& res) {
