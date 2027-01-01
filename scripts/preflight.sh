@@ -154,6 +154,9 @@ run "$SERVER_BUILD_DIR/nmc_route_access_test"
 log "verifying the log line for refused requests (unit)"
 run "$SERVER_BUILD_DIR/nmc_refused_request_log_test"
 
+log "verifying what the access log says about a request body (unit)"
+run "$SERVER_BUILD_DIR/nmc_request_body_summary_test"
+
 log "running functional server authorisation integration test"
 run env NMC_SERVER_BIN="$SERVER_BIN" python3 tests/functional/server_authz_integration_test.py
 

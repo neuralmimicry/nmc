@@ -27,7 +27,6 @@
     nmc_port: 8080
     nmc_docs_enabled: true
     nmc_max_body_bytes: 1048576
-    nmc_log_body_bytes: 2048
     nmc_oshift_api_url: "http://127.0.0.1:8000"
 
     # Server package delivery

@@ -4,6 +4,7 @@
 #include "APIRoutes.h"
 #include "LogText.h"
 #include "RefusedRequestLog.h"
+#include "RequestBodySummary.h"
 #include "RouteAccess.h"
 #include "Utils.h"
 #include "VersionCheck.h"
@@ -17,11 +18,18 @@
 #include <iostream>
 #include <set>
 #include <sstream>
+#include <utility>
 
 namespace NMC::Server {
 
     namespace {
 #include "APIRoutes_ExtractedCommon.inl"
+
+        // Set by the guard and read by the access log, both on the thread
+        // that answers the request. The log is skipped when the caller hangs
+        // up early, so a new request clears it (ensureRequestId), and it only
+        // counts together with the X-Request-ID that this puts in the answer.
+        thread_local bool callerLetThrough = false;
 
         constexpr const char* SERVICE_ACCESS_NONE = "none";
         constexpr const char* SERVICE_ACCESS_REQUEST = "request";
@@ -567,21 +575,23 @@ namespace NMC::Server {
                 ? req.get_header_value("X-Request-ID")
                 : res.get_header_value("X-Request-ID");
 
-        // The path and the headers arrive decoded and the body is free text:
-        // each of them can hold a line break.
+        const bool letThrough = std::exchange(callerLetThrough, false) && res.has_header("X-Request-ID");
+
+        // The path and the headers arrive decoded, so they can hold a line
+        // break. The body is not written, only what requestBodySummary says.
         std::cout << "[" << req.method << "] " << onOneLine(req.path);
         if (!requestId.empty()) {
             std::cout << " request_id=" << onOneLine(requestId);
         }
-        if (!req.body.empty() && shouldLogBody(req.path)) {
-            std::cout << " Body: " << onOneLine(redactBody(req.body));
-        } else if (!req.body.empty()) {
-            std::cout << " Body: [redacted]";
-        }
-        std::cout << std::endl;
+        std::cout << requestBodySummary(req.path, req.body, letThrough) << std::endl;
+    }
+
+    void APIRoutes::markCallerLetThrough() const {
+        callerLetThrough = true;
     }
 
     void APIRoutes::ensureRequestId(const httplib::Request& req, httplib::Response& res) const {
+        callerLetThrough = false;
         const std::string existing = req.get_header_value("X-Request-ID");
         if (!existing.empty()) {
             res.set_header("X-Request-ID", existing);
@@ -977,39 +987,6 @@ namespace NMC::Server {
 
         sendErrorResponse(res, 500, "Unsupported authentication mode.");
         return false;
-    }
-
-    bool APIRoutes::shouldLogBody(const std::string& path) const {
-        // Redact known sensitive endpoints (keys, scripts, credentials, provisioning).
-        const std::vector<std::string> redactedPrefixes = {
-                "/ssh/create",
-                "/vm/create",
-                "/providers/compute/instances/create",
-                "/model/upload",
-                "/connections/make",
-                "/auth/login",
-                "/openshift/clusters/request",
-                "/openstack/clusters/request",
-                "/proxmox/clusters/request",
-                "/node/recruit",
-                "/devices/controllers/event-subscriptions",
-                "/devices/controllers/actions",
-                "/github/actions/dispatch",
-                "/services/health/monitoring/auth/login"
-        };
-        for (const auto& prefix : redactedPrefixes) {
-            if (path.rfind(prefix, 0) == 0) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    std::string APIRoutes::redactBody(const std::string& body) const {
-        if (body.size() <= maxLogBodyBytes) {
-            return body;
-        }
-        return body.substr(0, maxLogBodyBytes) + "...(truncated)";
     }
 
     void APIRoutes::handleServerVersion(const httplib::Request& req, httplib::Response& res) {

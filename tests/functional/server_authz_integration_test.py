@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 from contextlib import contextmanager
 import hashlib
+import http.client
 import json
 import os
 import pathlib
@@ -2139,35 +2140,99 @@ def test_refused_requests_are_logged(backend: MockBackend) -> None:
         log_server.stop()
 
 
+def access_log_lines(server: NmcServerProcess, start: str, count: int) -> list[str]:
+    """The access log lines that begin with start. Waits for count of them, because the
+    server writes the line after the answer."""
+    deadline = time.monotonic() + 5
+    while True:
+        log_text = server.log_path.read_text(encoding="utf-8", errors="replace")
+        lines = [line for line in log_text.splitlines() if line.startswith(start)]
+        if len(lines) >= count or time.monotonic() >= deadline:
+            return lines
+        time.sleep(0.05)
+
+
 def test_access_log_has_one_line_per_request(backend: MockBackend) -> None:
-    """Line breaks in the path, the request id or the body do not start another log line."""
+    """Line breaks in the path, the request id or a field name do not start another log line."""
     forged = "[WARN] authz refused: {}"
     log_server = NmcServerProcess(backend.base_url)
     try:
         log_server.start()
-        request = urllib.request.Request(
-            f"{log_server.base_url}/no-such-path%0A{urllib.parse.quote(forged)}%0Dpath-end",
-            data=f'{{"note":\n{forged}\r\nbody-end"}}'.encode("utf-8"),
-            method="POST",
-            headers={"X-Request-ID": f"id%0A{urllib.parse.quote(forged)}%0Aid-end"},
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=10) as response:
-                status = response.status
-        except urllib.error.HTTPError as exc:
-            status = exc.code
-        assert_status(status, 404, "a path without a route")
+        for path, token, wanted in (
+            (f"/no-such-path%0A{urllib.parse.quote(forged)}%0Dpath-end", None, 404),
+            ("/bucket/create", "continuum-control-token", 400),
+        ):
+            request = urllib.request.Request(
+                f"{log_server.base_url}{path}",
+                data=json.dumps({f"field\n{forged}\r\nfield-end": 1}).encode("utf-8"),
+                method="POST",
+                headers={"X-Request-ID": f"id%0A{urllib.parse.quote(forged)}%0Aid-end"},
+            )
+            if token:
+                request.add_header("Authorization", f"Bearer {token}")
+            try:
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    status = response.status
+            except urllib.error.HTTPError as exc:
+                status = exc.code
+            assert_status(status, wanted, path)
 
-        deadline = time.monotonic() + 5
-        lines: list[str] = []
-        while not lines and time.monotonic() < deadline:
-            log_text = log_server.log_path.read_text(encoding="utf-8", errors="replace")
-            lines = [line for line in log_text.splitlines() if line.startswith("[POST] /no-such-path")]
-            time.sleep(0.05)
-        assert_true(len(lines) == 1, f"the request gives one line: {lines}")
-        assert_true(all(text in lines[0] for text in ("path-end", "id-end", "body-end")),
-                    f"path, request id and body are all on that line: {lines[0]}")
+        lines = access_log_lines(log_server, "[POST] ", 2)
+        assert_true(len(lines) == 2, f"each request gives one line: {lines}")
+        assert_true("path-end" in lines[0] and all("id-end" in line for line in lines),
+                    f"path and request id are on that line: {lines}")
         assert_true(refused_request_lines(log_server) == [], "text from a request must not start a line")
+    finally:
+        log_server.stop()
+
+
+def test_access_log_has_no_body_values(backend: MockBackend) -> None:
+    """The log gives the size of a body and, for a caller that was let through, its field names."""
+    control = "continuum-control-token"
+    bucket = {"name": "value-1", "location": "value-2", "type": "value-3"}
+    many = {f"field-{number:02}": "value-4" for number in range(25)}
+    twenty = ",".join(f'"field-{number:02}"' for number in range(20))
+    proxied = {"method": "POST", "path": "/api/login?next=value-5", "json": {"password": "value-6"}}
+    requests = (
+        # path, token, body, status (None: any), what follows the size
+        ("/bucket/create", control, bucket, 200, ' fields=["location","name","type"]'),
+        ("/bucket/create", "continuum-observe-token", bucket, 403, ""),
+        ("/bucket/create", None, bucket, 401, ""),
+        ("/bucket/create", control, many, 400, f" fields=[{twenty}] +5 more"),
+        ("/no-such-path", control, bucket, 404, ""),
+        ("/aarnn/proxy/runtime", "aarnn-use-token", proxied, None,
+         ' fields=["json","method","path"] upstream="POST /api/login"'),
+        ("/auth/login", None, {"username": "value-7", "password": "value-8"}, None, ""),
+        ("/bucket/create", control, ["value-9"], None, ""),
+    )
+    log_server = NmcServerProcess(backend.base_url)
+    try:
+        log_server.start()
+        address = urlsplit(log_server.base_url)
+        # All on one connection, which one server thread answers: the outcome
+        # of one request must not show up in the line of the next.
+        connection = http.client.HTTPConnection(address.hostname, address.port, timeout=10)
+        try:
+            for number, (path, token, body, wanted, _) in enumerate(requests):
+                headers = {"Content-Type": "application/json", "X-Request-ID": f"body-{number}"}
+                if token:
+                    headers["Authorization"] = f"Bearer {token}"
+                connection.request("POST", path, body=json.dumps(body).encode("utf-8"), headers=headers)
+                response = connection.getresponse()
+                response.read()
+                assert_true(wanted is None or response.status == wanted,
+                            f"request {number} to {path}: got {response.status}, wanted {wanted}")
+        finally:
+            connection.close()
+
+        lines = access_log_lines(log_server, "[POST] ", len(requests))
+        expected = [
+            f"[POST] {path} request_id=body-{number} size={len(json.dumps(body))}{summary}"
+            for number, (path, _, body, _, summary) in enumerate(requests)
+        ]
+        assert_true(lines == expected, f"access log lines:\n{lines}\nwanted:\n{expected}")
+        log_text = log_server.log_path.read_text(encoding="utf-8", errors="replace")
+        assert_true("value-" not in log_text, "no value of a body or a query may be in the log")
     finally:
         log_server.stop()
 
@@ -5913,6 +5978,7 @@ fi
     test_provider_mutations_require_dependency_policy(backend, provider_environment)
     test_refused_requests_are_logged(backend)
     test_access_log_has_one_line_per_request(backend)
+    test_access_log_has_no_body_values(backend)
     test_tightened_routes_warn_phase(backend)
     server = NmcServerProcess(backend.base_url, provider_environment=provider_environment)
     redfish_tmp_dir = tempfile.TemporaryDirectory(prefix="nmc-redfish-mock-")

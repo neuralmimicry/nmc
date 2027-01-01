@@ -300,7 +300,6 @@ namespace NMC::Server {
         std::string authToken;
         bool authRequired;
         size_t maxBodyBytes;
-        size_t maxLogBodyBytes;
         bool docsEnabled;
         std::string authMode;
         std::unique_ptr<OIDCValidator> oidcValidator;
@@ -366,8 +365,8 @@ namespace NMC::Server {
         void ensureRequestId(const httplib::Request& req, httplib::Response& res) const;
         bool enforceBodyLimit(const httplib::Request& req, httplib::Response& res) const;
         bool authorizeOrReject(const httplib::Request& req, httplib::Response& res) const;
-        bool shouldLogBody(const std::string& path) const;
-        std::string redactBody(const std::string& body) const;
+        /// Notes for the access log that the guard let this request's caller through.
+        void markCallerLetThrough() const;
         std::string extractAuthToken(const httplib::Request& req) const;
         /// Constant-time comparison with NMC_AUTH_TOKEN (false when unset).
         bool matchesStaticToken(const std::string& token) const;

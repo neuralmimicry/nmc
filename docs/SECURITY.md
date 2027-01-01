@@ -48,19 +48,18 @@ Additional details:
 - guarded routes receive `X-Request-ID`
 - caller-supplied `X-Request-ID` values are preserved
 - `NMC_MAX_BODY_BYTES` limits request-body size
-- `NMC_LOG_BODY_BYTES` limits how much non-sensitive body content is written to logs
 
-### 2.3 Sensitive body redaction
+### 2.3 Request bodies in the access log
 
-Request bodies are intentionally not logged for these endpoint prefixes:
-- `/ssh/create`
-- `/vm/create`
-- `/model/upload`
-- `/connections/make`
-- `/openshift/clusters/request`
-- `/openstack/clusters/request`
-- `/proxmox/clusters/request`
-- `/node/recruit`
+The access log has one line per request. For a request with a body it gives the size in bytes and, when the caller was let through, the names of the top-level JSON fields:
+
+```
+[POST] /bucket/create request_id=req-1 size=61 fields=["location","name","type"]
+```
+
+- Values are not logged, for any route.
+- At most 20 names of at most 64 bytes are written, then `+N more`. A request that is refused, a sign-in, and a path the server does not have give the size only.
+- For `/aarnn/proxy/*` the method and path of the proxied request are added as `upstream="POST /api/..."`, without the query.
 
 ### 2.4 Secret handling
 
@@ -251,7 +250,6 @@ These controls are still required in deployment:
 - `NMC_CENTRAL_AUTH_MAX_INFLIGHT`: distinct tokens looked up at once before callers get 503 (default 32)
 - `NMC_DOCS_ENABLED`: enable/disable built-in docs routes
 - `NMC_MAX_BODY_BYTES`: request body size cap
-- `NMC_LOG_BODY_BYTES`: max logged body length before truncation
 - `NMC_RELEASE_CHECK_URL`: override release-check endpoint
 - HTTP worker pool and timeouts (see `docs/ARCHITECTURE.md`, "HTTP server concurrency"): `NMC_HTTP_THREADS`, `NMC_HTTP_MAX_QUEUED`, `NMC_HTTP_KEEPALIVE_TIMEOUT_SECONDS`, `NMC_HTTP_KEEPALIVE_MAX_REQUESTS`, `NMC_HTTP_READ_TIMEOUT_SECONDS`, `NMC_HTTP_WRITE_TIMEOUT_SECONDS`, `NMC_HTTP_DEFER_ACCEPT_SECONDS`, `NMC_HTTP_BULKHEADS_ENABLED`, `NMC_HTTP_BULKHEAD_WAIT_MS`, `NMC_HTTP_BULKHEAD_<DOMAIN>`
 - Compatibility aliases: `NM_AUTH_MODE`, `NM_AUTH_TOKEN`, and `NM_OIDC_*`

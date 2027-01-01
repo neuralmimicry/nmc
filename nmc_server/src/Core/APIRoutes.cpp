@@ -124,16 +124,6 @@ namespace NMC::Server {
             }
         }
 
-        const char* maxLogBodyEnv = std::getenv("NMC_LOG_BODY_BYTES");
-        maxLogBodyBytes = 2048;
-        if (maxLogBodyEnv) {
-            try {
-                maxLogBodyBytes = static_cast<size_t>(std::stoul(maxLogBodyEnv));
-            } catch (const std::exception&) {
-                maxLogBodyBytes = 2048;
-            }
-        }
-
         const char* docsEnv = std::getenv("NMC_DOCS_ENABLED");
         docsEnabled = true;
         if (docsEnv) {
@@ -607,6 +597,7 @@ namespace NMC::Server {
             if (!authorizeOrReject(req, res)) {
                 return false;
             }
+            markCallerLetThrough();
             return true;
         };
 
