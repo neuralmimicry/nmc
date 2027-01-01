@@ -2671,7 +2671,7 @@ users:
         void K8sHandlers::handleScaleRefiner(
                 const httplib::Request& req,
                 httplib::Response& res,
-                const std::function<void(const nlohmann::json&)>& onAccepted
+                const ChangeCallback& onAccepted
         ) {
             KubernetesCallScope apiClientLock(apiClientMutex, apiClient, kubernetesRequestTimeoutSeconds);
             try {

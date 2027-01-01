@@ -31,6 +31,11 @@ namespace NMC::Server {
         // counts together with the X-Request-ID that this puts in the answer.
         thread_local bool callerLetThrough = false;
 
+        // The account of that caller, set and cleared the same way. A record
+        // of a change takes it from here: a second look at the token could
+        // wait for the central service and hold up the change.
+        thread_local std::string callerAccount;
+
         constexpr const char* SERVICE_ACCESS_NONE = "none";
         constexpr const char* SERVICE_ACCESS_REQUEST = "request";
         constexpr const char* SERVICE_ACCESS_OBSERVE = "observe";
@@ -546,11 +551,11 @@ namespace NMC::Server {
             if (!requirement.legacyAccessLevel.empty()
                 && RouteAccess::tightenedRoutesWarnOnly()
                 && claimsAllowRequirement(claims, requirement.serviceKey, requirement.legacyAccessLevel)) {
-                std::cerr << "[WARN] authz: " << onOneLine(firstStringValue(claims, {"user"}, "unknown"))
-                          << " holds " << requirement.serviceKey << ":" << requirement.legacyAccessLevel
-                          << " but " << req.method << " " << onOneLine(req.path) << " now needs "
-                          << requirement.serviceKey << ":" << requirement.accessLevel
-                          << "; allowed because NMC_AUTHZ_TIGHTENED_ROUTES=warn" << std::endl;
+                std::cerr << "[WARN] authz: " + onOneLine(firstStringValue(claims, {"user"}, "unknown"))
+                             + " holds " + requirement.serviceKey + ":" + requirement.legacyAccessLevel
+                             + " but " + req.method + " " + onOneLine(req.path) + " now needs "
+                             + requirement.serviceKey + ":" + requirement.accessLevel
+                             + "; allowed because NMC_AUTHZ_TIGHTENED_ROUTES=warn\n" << std::flush;
                 return true;
             }
             logRefusedRequest(claims, req, requirement);
@@ -579,19 +584,26 @@ namespace NMC::Server {
 
         // The path and the headers arrive decoded, so they can hold a line
         // break. The body is not written, only what requestBodySummary says.
-        std::cout << "[" << req.method << "] " << onOneLine(req.path);
+        std::string line = "[" + req.method + "] " + onOneLine(req.path);
         if (!requestId.empty()) {
-            std::cout << " request_id=" << onOneLine(requestId);
+            line += " request_id=" + onOneLine(requestId);
         }
-        std::cout << requestBodySummary(req.path, req.body, letThrough) << std::endl;
+        line += requestBodySummary(req.path, req.body, letThrough) + "\n";
+        // In one piece, or another thread's line can get in between.
+        std::cout << line << std::flush;
     }
 
     void APIRoutes::markCallerLetThrough() const {
         callerLetThrough = true;
     }
 
+    std::string APIRoutes::requestActor() const {
+        return callerAccount.empty() ? "authenticated-client" : onOneLine(callerAccount.substr(0, 160));
+    }
+
     void APIRoutes::ensureRequestId(const httplib::Request& req, httplib::Response& res) const {
         callerLetThrough = false;
+        callerAccount.clear();
         const std::string existing = req.get_header_value("X-Request-ID");
         if (!existing.empty()) {
             res.set_header("X-Request-ID", existing);
@@ -930,6 +942,7 @@ namespace NMC::Server {
                     sendErrorResponse(res, 403, "Forbidden.");
                     return false;
                 }
+                callerAccount = "nmc-static-admin-service-token";
                 return true;
             }
             nlohmann::json claims;
@@ -939,6 +952,7 @@ namespace NMC::Server {
                     sendErrorResponse(res, 403, "Forbidden.");
                     return false;
                 }
+                callerAccount = firstStringValue(claims, {"user", "sub"}, "authenticated-user");
                 return true;
             }
             if (validation == CentralAuthValidationStatus::unavailable) {
@@ -982,6 +996,7 @@ namespace NMC::Server {
                 sendErrorResponse(res, 403, "Forbidden.");
                 return false;
             }
+            callerAccount = firstStringValue(claims, {"preferred_username", "sub"}, "authenticated-oidc-client");
             return true;
         }
 

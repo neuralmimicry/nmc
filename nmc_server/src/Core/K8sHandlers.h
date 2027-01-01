@@ -110,20 +110,25 @@ namespace NMC {
             void handleGetDeploymentRecoveryStatus(const httplib::Request& req, httplib::Response& res);
             /** Read bounded Kubernetes Events for Pods selected by one Deployment. */
             void handleGetDeploymentEvents(const httplib::Request& req, httplib::Response& res);
-            void handleRestartDeployment(const httplib::Request& req, httplib::Response& res);
+            // Called with the target and the values before and after once
+            // Kubernetes has accepted a change.
+            using ChangeCallback = std::function<void(const nlohmann::json&)>;
+            void handleRestartDeployment(const httplib::Request& req, httplib::Response& res,
+                                         const ChangeCallback& onAccepted);
             void handleGetDeploymentStatus(const httplib::Request& req, httplib::Response& res);
             void handleGetStatefulSetStatus(const httplib::Request& req, httplib::Response& res);
-            void handleRolloutDeploymentImage(const httplib::Request& req, httplib::Response& res);
+            void handleRolloutDeploymentImage(const httplib::Request& req, httplib::Response& res,
+                                              const ChangeCallback& onAccepted);
             void handleResumeK8sCluster(const httplib::Request& req, httplib::Response& res);
             void handleSuspendK8sCluster(const httplib::Request& req, httplib::Response& res);
             void handleGetRefinerStatus(const httplib::Request& req, httplib::Response& res);
             void handleGetWorkloadLogs(const httplib::Request& req, httplib::Response& res);
-            // Calls onAccepted with the target and the numbers before and after
-            // once Kubernetes has accepted the change.
             void handleScaleRefiner(const httplib::Request& req, httplib::Response& res,
-                                    const std::function<void(const nlohmann::json&)>& onAccepted);
-            void handleConfigureOctoBot(const httplib::Request& req, httplib::Response& res);
-            void handleConfigureAarnnFpvStorage(const httplib::Request& req, httplib::Response& res);
+                                    const ChangeCallback& onAccepted);
+            void handleConfigureOctoBot(const httplib::Request& req, httplib::Response& res,
+                                        const ChangeCallback& onAccepted);
+            void handleConfigureAarnnFpvStorage(const httplib::Request& req, httplib::Response& res,
+                                                const ChangeCallback& onAccepted);
 
             // Vcluster management handlers
             void handleCreateVCluster(const httplib::Request& req, httplib::Response& res);

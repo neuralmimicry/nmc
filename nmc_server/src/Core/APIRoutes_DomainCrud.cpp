@@ -205,7 +205,8 @@ namespace NMC::Server {
         });
         svr.Post("/k8s/deployment/restart", [this, guard](const httplib::Request& req, httplib::Response& res) {
             if (!guard(req, res)) return;
-            k8sHandlers->handleRestartDeployment(req, res);
+            k8sHandlers->handleRestartDeployment(req, res, deploymentChangeRecorder(
+                    {"deployment-restart", "deployment", "restarted"}, res));
         });
         svr.Post(R"(/k8s/resume/(.*))", [this, guard](const httplib::Request& req, httplib::Response& res) {
             if (!guard(req, res)) return;
@@ -471,6 +472,7 @@ namespace NMC::Server {
         if (created) {
             scheduleServerStateSnapshot(mutationTs);
             recordServerStateEvent("connection", eventKey, "created", mutationTs, eventPayload);
+            logRegistryChange("connection", eventKey, "created", res);
         }
         sendJsonResponse(res, apiResponse);
         if (created) {
@@ -528,6 +530,7 @@ namespace NMC::Server {
         if (removed) {
             scheduleServerStateSnapshot(mutationTs);
             recordServerStateEvent("connection", name, "dropped", mutationTs, eventPayload);
+            logRegistryChange("connection", name, "dropped", res);
         }
         sendJsonResponse(res, apiResponse);
     }
@@ -603,6 +606,7 @@ namespace NMC::Server {
 
         scheduleServerStateSnapshot(mutationTs);
         recordServerStateEvent("connection", eventKey, "selected", mutationTs, eventPayload);
+        logRegistryChange("connection", eventKey, "selected", res);
         sendJsonResponse(res, apiResponse);
     }
 
@@ -658,6 +662,7 @@ namespace NMC::Server {
 
             scheduleServerStateSnapshot(mutationTs);
             recordServerStateEvent("bucket", name, "created", mutationTs, eventPayload);
+            logRegistryChange("bucket", name, "created", res);
             sendJsonResponse(res, apiResponse);
 
         } catch (const nlohmann::json::parse_error& e) {
@@ -703,6 +708,7 @@ namespace NMC::Server {
         }
         scheduleServerStateSnapshot(mutationTs);
         recordServerStateEvent("bucket", name, "deleted", mutationTs, eventPayload);
+        logRegistryChange("bucket", name, "deleted", res);
         sendJsonResponse(res, apiResponse);
     }
 

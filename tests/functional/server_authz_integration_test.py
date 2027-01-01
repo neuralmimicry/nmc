@@ -34,7 +34,7 @@ from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import parse_qs, urlsplit
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, Iterator
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -1406,6 +1406,7 @@ class K8sRecoveryAPIMock:
     def __init__(self) -> None:
         self._lease_age_seconds = 0
         self._metrics_delay_seconds = 0
+        self.patch_status = 200
         self.metrics_started = threading.Event()
         self._lock = threading.Lock()
         owner = self
@@ -1422,6 +1423,17 @@ class K8sRecoveryAPIMock:
                     return
                 body = json.dumps(payload).encode("utf-8")
                 self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_PATCH(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                status = owner.patch_status
+                body = json.dumps(owner._response_for(urlsplit(self.path).path) if status == 200
+                                  else {"kind": "Status", "status": "Failure", "code": status}).encode("utf-8")
+                self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -2093,6 +2105,17 @@ def refused_request_lines(server: NmcServerProcess) -> list[dict[str, Any]]:
     return [json.loads(line[len(prefix):]) for line in log_text.splitlines() if line.startswith(prefix)]
 
 
+def change_records(server: NmcServerProcess, label: str) -> list[dict[str, Any]]:
+    """The recorded changes with this label in the server's log, without the
+    request ids, which are different each time."""
+    prefix = f"[{label}] "
+    log_text = server.log_path.read_text(encoding="utf-8", errors="replace")
+    records = [json.loads(line[len(prefix):]) for line in log_text.splitlines() if line.startswith(prefix)]
+    for record in records:
+        assert_true(isinstance(record.pop("request_id", None), str), f"a change names its request: {record}")
+    return records
+
+
 def test_refused_requests_are_logged(backend: MockBackend) -> None:
     """A request refused for its access level gives one log line, an allowed one gives none."""
     log_server = NmcServerProcess(backend.base_url)
@@ -2186,10 +2209,41 @@ def test_access_log_has_one_line_per_request(backend: MockBackend) -> None:
         log_server.stop()
 
 
+def test_access_log_lines_do_not_mix(backend: MockBackend) -> None:
+    """Requests that are answered at the same time each keep a line of their own."""
+    threads, each = 8, 150
+    # A long path takes the server longer to write, so lines written in pieces do meet.
+    path = "/no-such-path-" + "x" * 4000
+    log_server = NmcServerProcess(backend.base_url)
+
+    def send(number: int) -> None:
+        address = urlsplit(log_server.base_url)
+        connection = http.client.HTTPConnection(address.hostname, address.port, timeout=10)
+        try:
+            for count in range(each):
+                connection.request("GET", path, headers={"X-Request-ID": f"mix-{number}-{count}"})
+                connection.getresponse().read()
+        finally:
+            connection.close()
+
+    try:
+        log_server.start()
+        with ThreadPoolExecutor(max_workers=threads) as pool:
+            list(pool.map(send, range(threads)))
+        wanted = {f"[GET] {path} request_id=mix-{number}-{count}"
+                  for number in range(threads) for count in range(each)}
+        lines = access_log_lines(log_server, "[GET] /no-such-path-", threads * each)
+        damaged = sorted(set(lines) - wanted)
+        assert_true(len(lines) == len(wanted) and set(lines) == wanted,
+                    f"{len(wanted)} requests gave {len(lines)} lines, {len(damaged)} of them mixed: {[line[:60] + '...' + line[-60:] for line in damaged[:3]]}")
+    finally:
+        log_server.stop()
+
+
 def test_access_log_has_no_body_values(backend: MockBackend) -> None:
     """The log gives the size of a body and, for a caller that was let through, its field names."""
     control = "continuum-control-token"
-    bucket = {"name": "value-1", "location": "value-2", "type": "value-3"}
+    bucket = {"name": "log-bucket", "location": "value-2", "type": "value-3"}
     many = {f"field-{number:02}": "value-4" for number in range(25)}
     twenty = ",".join(f'"field-{number:02}"' for number in range(20))
     proxied = {"method": "POST", "path": "/api/login?next=value-5", "json": {"password": "value-6"}}
@@ -2235,6 +2289,52 @@ def test_access_log_has_no_body_values(backend: MockBackend) -> None:
         assert_true("value-" not in log_text, "no value of a body or a query may be in the log")
     finally:
         log_server.stop()
+
+
+def test_bucket_and_connection_changes_are_recorded(backend: MockBackend) -> None:
+    """By name only: an endpoint can hold a password or a key."""
+    endpoint = "https://user:value-1@endpoint.example.test/?key=value-2"
+    control = "continuum-control-token"
+    requests = (
+        # token, method, path, body, status, label and record of an accepted change
+        ("continuum-observe-token", "POST", "/bucket/create", {"name": "b1"}, 403, None),
+        (control, "POST", "/bucket/create", {"name": "b1", "location": "value-3", "type": "value-4"}, 200,
+         ("bucket", "created", "b1")),
+        (control, "POST", "/bucket/create", {"name": "b1", "location": "value-3", "type": "value-4"}, 409, None),
+        (STATIC_ADMIN_TOKEN, "DELETE", "/bucket/delete/b1", None, 200, ("bucket", "deleted", "b1")),
+        (control, "DELETE", "/bucket/delete/b1", None, 404, None),
+        (control, "POST", "/connections/make", {"name": "c1", "endpoint": endpoint}, 201, ("connection", "created", "c1")),
+        (STATIC_ADMIN_TOKEN, "POST", "/connections/select", {"name": "c1"}, 200, ("connection", "selected", "c1")),
+        (control, "POST", "/connections/select", {"name": "c2"}, 404, None),
+        (control, "DELETE", "/connections/c1", None, 200, ("connection", "dropped", "c1")),
+    )
+    actors = {control: TOKEN_IDENTITIES[control]["user"], STATIC_ADMIN_TOKEN: "nmc-static-admin-service-token"}
+    wanted: dict[str, list[dict[str, Any]]] = {"bucket": [], "connection": []}
+    server = NmcServerProcess(backend.base_url)
+    try:
+        server.start()
+        address = urlsplit(server.base_url)
+        # On one connection, so one server thread answers for both accounts.
+        connection = http.client.HTTPConnection(address.hostname, address.port, timeout=10)
+        try:
+            for token, method, path, body, status, change in requests:
+                connection.request(method, path, body=None if body is None else json.dumps(body),
+                                   headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+                response = connection.getresponse()
+                answer = response.read()
+                assert_true(response.status == status, f"{method} {path}: {response.status}, wanted {status}: {answer!r}")
+                if change:
+                    label, action, name = change
+                    wanted[label].append({"action": action, label: name, "actor": actors[token]})
+        finally:
+            connection.close()
+        for label, records in wanted.items():
+            changes = change_records(server, label)
+            assert_true(changes == records, f"recorded {label} changes:\n{changes}\nwanted:\n{records}")
+        assert_true("value-" not in server.log_path.read_text(encoding="utf-8", errors="replace"),
+                    "nothing but the name of a bucket or a connection may be in the log")
+    finally:
+        server.stop()
 
 
 def test_tightened_routes_warn_phase(backend: MockBackend) -> None:
@@ -4486,6 +4586,31 @@ def test_recovery_uses_fresh_nodelease_not_node_status_heartbeat(backend_base_ur
         kube_api.stop()
 
 
+def test_accepted_deployment_restart_is_recorded(backend_base_url: str) -> None:
+    kube_api = K8sRecoveryAPIMock()
+    kube_api.start()
+    server = NmcServerProcess(backend_base_url, recovery_enabled=True, k8s_server_url=kube_api.base_url)
+    try:
+        server.start()
+        for patch_status, request_id in ((409, "restart-refused-0001"), (200, "restart-accepted-0001")):
+            kube_api.patch_status = patch_status
+            status, payload = request_json(
+                server.base_url, "POST", "/k8s/deployment/restart", token="continuum-control-token",
+                payload={"cluster_id": "authz-test-cluster", "namespace": "gail", "deployment": "gail",
+                         "request_id": request_id},
+            )
+            assert_status(status, patch_status, f"restart request: {payload}")
+        changes = change_records(server, "deployment-restart")
+        assert_true(changes == [{
+            "actor": TOKEN_IDENTITIES["continuum-control-token"]["user"],
+            "cluster_id": "authz-test-cluster", "namespace": "gail", "deployment": "gail",
+            "recovery_request_id": "restart-accepted-0001",
+        }], f"only the accepted restart is recorded: {changes}")
+    finally:
+        server.stop()
+        kube_api.stop()
+
+
 def test_k8s_image_rollout_requires_control_scope_and_explicit_policy(backend_base_url: str) -> None:
     image = "ghcr.io/neuralmimicry/octobot@sha256:" + "a" * 64
     request = {
@@ -4639,6 +4764,15 @@ def test_aarnn_fpv_storage_is_scoped_persistent_conditional_and_idempotent(backe
         status, payload = request_json(server.base_url, "POST", path, token="continuum-control-token", payload=worker_request)
         assert_status(status, 200, "FPV consumers receive the same shared path")
         assert_true(payload["data"]["job_root"] == "/var/lib/aarnn/fpv-jobs", "Workers must read producer storage")
+        changes = change_records(server, "aarnn-fpv-storage")
+        wanted = [{
+            "actor": TOKEN_IDENTITIES["continuum-control-token"]["user"],
+            "cluster_id": sent["cluster_id"], "namespace": "aarnn", "deployment": sent["deployment"],
+            "container": container, "image_before": image, "image_after": pinned_image,
+            "job_root_before": "/data/fpv-jobs", "job_root_after": "/var/lib/aarnn/fpv-jobs",
+            "fpv_storage_request_id": sent["request_id"], "change_id": sent["change_id"],
+        } for sent, container in ((request, "web-ui"), (worker_request, "fpv-worker"))]
+        assert_true(changes == wanted, f"only the two accepted repairs are recorded:\n{changes}\nwanted:\n{wanted}")
     finally:
         with backend._lock: backend.k8s_pod_status_override = None
         with backend._lock: backend.k8s_patch_status_override = None
@@ -4826,6 +4960,13 @@ def test_k8s_image_rollout_updates_only_allowlisted_container_and_deduplicates(
         assert_status(status, 409, "stale expected image must block another rollout")
         assert_true(backend.count_requests(patch_path, "PATCH") == 1,
                     "a stale expected-image conflict must not reach Kubernetes as a patch")
+        changes = change_records(server, "image-rollout")
+        assert_true(changes == [{
+            "actor": TOKEN_IDENTITIES["continuum-control-token"]["user"],
+            "cluster_id": "authz-test-cluster", "namespace": "octobot", "deployment": "octobot",
+            "container": "octobot", "image_before": request["expected_image"], "image_after": image,
+            "rollout_request_id": request["request_id"], "change_id": request["change_id"],
+        }], f"only the accepted rollout is recorded, with the image before and after: {changes}")
     finally:
         server.stop()
 
@@ -5086,6 +5227,36 @@ def test_octobot_configuration_is_allowlisted_conditional_and_idempotent(
         assert_status(status, 409, "replay of the old body after its request ID was reused")
         assert_true(backend.count_requests(patch_path, "PATCH") - patches_before == 3,
                     "replaying an old expected marker must not patch Kubernetes")
+
+        # A change id that is no plain identifier is recorded by its length.
+        worded = dict(newer, request_id="octobot-config-20261010-03", expected_request_id=reused_id["request_id"],
+                      change_id="note:words/of-a-person", service_integrations_enabled=True)
+        status, _ = request_json(
+            server.base_url,
+            "POST",
+            "/k8s/octobot/configuration",
+            token="continuum-control-token",
+            payload=worded,
+        )
+        assert_status(status, 200, "OctoBot policy request with a change id that is no plain identifier")
+        common = {
+            "actor": TOKEN_IDENTITIES["continuum-control-token"]["user"],
+            "cluster_id": request["cluster_id"], "namespace": "octobot", "deployment": "octobot",
+        }
+        wanted = [
+            dict(common, octobot_config_request_id=sent["request_id"],
+                 live_execution_before=before[0], live_execution_after=sent["live_execution"],
+                 service_integrations_before=before[1],
+                 service_integrations_after=sent["service_integrations_enabled"], **change_id)
+            for sent, before, change_id in (
+                (request, (False, False), {"change_id": request["change_id"]}),
+                (newer, (True, False), {"change_id": newer["change_id"]}),
+                (reused_id, (False, False), {"change_id": reused_id["change_id"]}),
+                (worded, (True, False), {"change_id_length": len(worded["change_id"])}),
+            )
+        ]
+        changes = change_records(server, "octobot-configuration")
+        assert_true(changes == wanted, f"each accepted change is recorded:\n{changes}\nwanted:\n{wanted}")
     finally:
         server.stop()
 
@@ -5166,6 +5337,23 @@ def test_tracey_route_authorisation(server: NmcServerProcess, backend: MockBacke
         backend.count_requests("/tracey-target/control/tracey_guard", "POST") == 1,
         "allowed tracey control requests should reach the upstream status endpoint exactly once",
     )
+
+    unreachable = dict(heartbeat_payload, agent_id="authz-agent-2",
+                       status_addr=f"http://127.0.0.1:{reserve_port()}/tracey-target")
+    status, _ = request_json(server.base_url, "POST", "/tracey/agents/heartbeat", token="tracey-use-token",
+                             payload=unreachable)
+    assert_status(status, 200, "heartbeat of an agent that does not answer")
+    status, _ = request_json(server.base_url, "POST", "/tracey/agents/authz-agent-2/control",
+                             token="tracey-control-token",
+                             payload={"overhead_budget_pct": 2.5, "enabled": "words of a person", "note": "more words"})
+    assert_status(status, 502, "control request without an answer")
+    actor = TOKEN_IDENTITIES["tracey-control-token"]["user"]
+    changes = change_records(server, "tracey-control")
+    assert_true(changes == [
+        {"actor": actor, "agent_id": "authz-agent-1", "enabled": False, "upstream_status": 200},
+        {"actor": actor, "agent_id": "authz-agent-2", "overhead_budget_pct": 2.5, "enabled_length": 17,
+         "other_fields": 1, "upstream_status": None},
+    ], f"each control request that was sent is recorded, by named fields: {changes}")
 
 
 def test_aarnn_route_authorisation(server: NmcServerProcess, backend: MockBackend) -> None:
@@ -5387,6 +5575,90 @@ def test_gail_trading_route_authorisation(server: NmcServerProcess, backend: Moc
         backend.count_requests("/v1/trading/pause", "POST") == 2,
         "Gail service control access should reach Gail pause exactly once",
     )
+
+
+@contextmanager
+def server_that_hangs_up() -> Iterator[tuple[str, list[bytes]]]:
+    """Takes each request and closes the connection without an answer. Gives
+    its address and the first line of each request it got."""
+    received: list[bytes] = []
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        def serve() -> None:
+            while True:
+                try:
+                    connection, _ = listener.accept()
+                except OSError:
+                    return
+                with connection, connection.makefile("rb") as stream:
+                    received.append(stream.readline().strip())
+                    length = 0
+                    for header in iter(stream.readline, b"\r\n"):
+                        name, _, value = header.partition(b":")
+                        if name.lower() == b"content-length":
+                            length = int(value)
+                    stream.read(length)
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{listener.getsockname()[1]}", received
+        finally:
+            listener.shutdown(socket.SHUT_RDWR)
+            thread.join(timeout=5)
+
+
+def test_gail_trading_request_without_an_answer_is_recorded(backend: MockBackend) -> None:
+    """Gail got the request and may have acted on it, so there must be a record."""
+    with server_that_hangs_up() as (gail_url, received):
+        server = NmcServerProcess(backend.base_url, provider_environment={"NMC_GAIL_BASE_URL": gail_url})
+        try:
+            server.start()
+            status, _ = request_json(server.base_url, "POST", "/gail/trading/pause",
+                                     token="gail-trading-control-token", payload={})
+            assert_status(status, 502, "a pause that Gail got but did not answer")
+            assert_true(received == [b"POST /v1/trading/pause HTTP/1.1"], f"Gail got the request once: {received}")
+            changes = change_records(server, "gail-trading")
+            assert_true(changes == [{"actor": TOKEN_IDENTITIES["gail-trading-control-token"]["user"],
+                                     "operation": "pause", "upstream_status": None}],
+                        f"the pause is recorded, without a status: {changes}")
+        finally:
+            server.stop()
+
+
+def test_gail_trading_changes_are_recorded(backend: MockBackend) -> None:
+    override = {"action": "hold", "exchange": "test", "symbol": "BTC/USDT", "amount_usd": 5.5,
+                "reason": "words of a person", "note": "more words"}
+    override_record = {"action": "hold", "exchange": "test", "symbol": "BTC/USDT", "amount_usd": 5.5,
+                       "reason_length": 17, "other_fields": 1}
+    config = {"evaluation_interval_seconds": 60, "target_currencies": ["BTC", "ETH"], "fuzzy_weight": None}
+    actor = TOKEN_IDENTITIES["gail-trading-control-token"]["user"]
+    for gail_url, wanted, upstream in (
+        (backend.base_url, 200, 200),
+        (f"http://127.0.0.1:{reserve_port()}", 502, None),  # sent, no answer
+        ("", 503, None),  # Gail not configured, nothing sent
+    ):
+        environment = {"NMC_GAIL_BASE_URL": gail_url, "GAIL_BASE_URL": "", "NMC_GAIL_URL": "", "GAIL_URL": ""}
+        server = NmcServerProcess(backend.base_url, provider_environment=environment)
+        try:
+            server.start()
+            expected = []
+            for operation, body, fields in (
+                ("config", config, config), ("override", override, override_record),
+                ("pause", {}, {}), ("resume", {}, {}), ("evaluate", {}, {}),
+            ):
+                path = f"/gail/trading/{operation}"
+                status, _ = request_json(server.base_url, "POST", path, token="gail-trading-observe-token", payload=body)
+                assert_status(status, 403, f"{path} with observe access")
+                status, _ = request_json(server.base_url, "POST", path, token="gail-trading-control-token", payload=body)
+                assert_status(status, wanted, f"{path} with control access")
+                if wanted != 503:
+                    expected.append(dict(fields, actor=actor, operation=operation, upstream_status=upstream))
+            changes = change_records(server, "gail-trading")
+            assert_true(changes == expected, f"recorded Gail trading changes:\n{changes}\nwanted:\n{expected}")
+            assert_true("words" not in server.log_path.read_text(encoding="utf-8", errors="replace"),
+                        "text written by a person may not be in the log")
+        finally:
+            server.stop()
 
 
 def test_k8s_workload_logs_require_control_and_enforce_bounds(server: NmcServerProcess) -> None:
@@ -5978,7 +6250,9 @@ fi
     test_provider_mutations_require_dependency_policy(backend, provider_environment)
     test_refused_requests_are_logged(backend)
     test_access_log_has_one_line_per_request(backend)
+    test_access_log_lines_do_not_mix(backend)
     test_access_log_has_no_body_values(backend)
+    test_bucket_and_connection_changes_are_recorded(backend)
     test_tightened_routes_warn_phase(backend)
     server = NmcServerProcess(backend.base_url, provider_environment=provider_environment)
     redfish_tmp_dir = tempfile.TemporaryDirectory(prefix="nmc-redfish-mock-")
@@ -6015,10 +6289,13 @@ fi
         test_tracey_route_authorisation(server, backend)
         test_aarnn_route_authorisation(server, backend)
         test_gail_trading_route_authorisation(server, backend)
+        test_gail_trading_changes_are_recorded(backend)
+        test_gail_trading_request_without_an_answer_is_recorded(backend)
         test_recovery_fails_closed_without_configured_cluster_identity(backend.base_url)
         test_recovery_fails_closed_without_authenticated_kubeconfig(backend.base_url)
         test_recovery_requires_an_explicit_valid_enable_value(backend.base_url)
         test_recovery_uses_fresh_nodelease_not_node_status_heartbeat(backend.base_url)
+        test_accepted_deployment_restart_is_recorded(backend.base_url)
         test_k8s_image_rollout_requires_control_scope_and_explicit_policy(backend.base_url)
         test_octobot_image_rollout_rejects_incomplete_or_divergent_bootstrap(backend)
         test_k8s_image_rollout_updates_only_allowlisted_container_and_deduplicates(backend.base_url, backend)

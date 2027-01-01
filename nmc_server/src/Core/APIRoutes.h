@@ -392,7 +392,8 @@ namespace NMC::Server {
         void handleGitHubActionsRun(const httplib::Request& req, httplib::Response& res);
         void handleGitHubActionsCancel(const httplib::Request& req, httplib::Response& res);
         void handleGitHubActionsResult(const httplib::Request& req, httplib::Response& res);
-        std::string requestActor(const httplib::Request& req) const;
+        // The account the guard let through, for a record of what it did.
+        std::string requestActor() const;
         void handleAuthLogin(const httplib::Request& req, httplib::Response& res);
         void handleAuthSession(const httplib::Request& req, httplib::Response& res);
 
@@ -568,8 +569,31 @@ namespace NMC::Server {
                                     const std::string& action,
                                     int64_t tsMs,
                                     nlohmann::json payload);
-        void recordRefinerScale(const std::string& actor, const std::string& requestId,
-                                const nlohmann::json& change);
+        // What a recorded change is called: "[label] {...}" in the log, the
+        // other two in the event store.
+        struct ChangeKind {
+            std::string label;
+            std::string entityType;
+            std::string action;
+        };
+        // Writes "[label] {...}" with the account and the request id to the log
+        // and returns the JSON.
+        std::string logChange(const std::string& label, const std::string& actor,
+                              const httplib::Response& res, nlohmann::json change) const;
+        // For a bucket or a connection, whose event is stored elsewhere: its
+        // name and what was done, nothing else of what it holds.
+        void logRegistryChange(const std::string& entity, const std::string& name, const std::string& action,
+                               const httplib::Response& res) const;
+        // Records who changed what. The change has only named fields, never
+        // a request body or free text (see namedFields).
+        void recordChange(const ChangeKind& kind, const std::string& target, const std::string& actor,
+                          const httplib::Response& res, nlohmann::json change);
+        // For the Kubernetes handlers, which call it once a change of a
+        // Deployment is accepted.
+        std::function<void(const nlohmann::json&)> deploymentChangeRecorder(
+                const ChangeKind& kind, const httplib::Response& res);
+        void proxyGailTradingChange(const httplib::Request& req, httplib::Response& res,
+                                    const std::string& operation);
         nlohmann::json buildTraceyStateSnapshotLocked(int64_t nowMs) const;
         void restoreTraceyStateSnapshotLocked(const nlohmann::json& snapshot);
         void scheduleTraceyStateSnapshotLocked(int64_t nowMs);

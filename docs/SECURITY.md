@@ -214,6 +214,26 @@ refused outright for an untrusted address. Responses are capped at
   - **No overlapping runs.** Unit restarts, apt and the reboot run under the host-wide lock the SwarmHPC wrapper uses (`flock -n`). A busy lock or a lost SSH session waits; it never starts a second run.
   - **No BMC.** Planned maintenance never issues a BMC power action. While a host is held, the server refuses power actions for it, and for any device its controller also manages (`423 host_under_maintenance`). Maintenance host ids must be inventory device ids.
 
+### 2.8 Records of changes
+
+The server records who changed what for these operations. Each record is one line in the server's log, `[<label>] {<JSON>}`, and also goes to the server's event store if PostgreSQL is configured.
+
+| Label | Route | Recorded besides `actor` and `request_id` |
+|---|---|---|
+| `refiner-scale` | `POST /k8s/refiner/scale` | target, `replicas_before`, `replicas_after` |
+| `image-rollout` | `POST /k8s/deployment/image-rollout` | target, container, `image_before`, `image_after`, rollout request id, change id |
+| `octobot-configuration` | `POST /k8s/octobot/configuration` | target, both settings before and after, configuration request id, change id |
+| `aarnn-fpv-storage` | `POST /k8s/aarnn/fpv-storage` | target, container, image and job folder before and after, storage request id, change id |
+| `deployment-restart` | `POST /k8s/deployment/restart` | target, recovery request id |
+| `tracey-control` | `POST /tracey/agents/{id}/control` | agent id, the control fields, `upstream_status` |
+| `gail-trading` | `POST /gail/trading/{config,pause,resume,override,evaluate}` | operation, the configuration or override fields, `upstream_status` |
+| `bucket` | `POST /bucket/create`, `DELETE /bucket/delete/{name}` | name, action |
+| `connection` | `POST /connections/make`, `POST /connections/select`, `DELETE /connections/{name}` | name, action |
+
+- A change of a Deployment is recorded when Kubernetes has accepted it. A request to a Tracey agent or to Gail is recorded whenever it was sent; `upstream_status` is the status of the answer, or `null` if none came.
+- The line is written before the caller gets the answer. The event store takes the record from a queue in its own thread, so a slow or missing database does not hold up a change or its answer.
+- Only named fields are recorded. A field that is free text, such as the reason of an override, is recorded by its length (`reason_length`), and fields with other names are only counted (`other_fields`).
+
 ## 3. Public Surfaces
 
 Public by design:
