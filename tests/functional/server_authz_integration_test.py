@@ -177,6 +177,12 @@ TOKEN_IDENTITIES: dict[str, dict[str, Any]] = {
             "continuum": build_service_access_entry("continuum", "use", "observe"),
         },
     ),
+    "line-break-name-token": build_identity(
+        'line-break\n[WARN] authz refused: {"account":"someone-else"}\r\nend',
+        service_access={
+            "continuum": build_service_access_entry("continuum", "none", "observe"),
+        },
+    ),
     "central-auth-concurrency-token": build_identity(
         "auth-concurrency-user",
         service_access={
@@ -2077,6 +2083,93 @@ def test_continuum_writes_need_control(server: NmcServerProcess) -> None:
     assert_status(status, 200, "HEAD needs what GET needs (observe)")
     status, _ = request_json(server.base_url, "HEAD", "/k8s/list", token="continuum-observe-token")
     assert_true(status != 403, f"HEAD on an observe route must not be refused for scope, got {status}")
+
+
+def refused_request_lines(server: NmcServerProcess) -> list[dict[str, Any]]:
+    """The fields of each "authz refused" line in the server's log."""
+    prefix = "[WARN] authz refused: "
+    log_text = server.log_path.read_text(encoding="utf-8", errors="replace")
+    return [json.loads(line[len(prefix):]) for line in log_text.splitlines() if line.startswith(prefix)]
+
+
+def test_refused_requests_are_logged(backend: MockBackend) -> None:
+    """A request refused for its access level gives one log line, an allowed one gives none."""
+    log_server = NmcServerProcess(backend.base_url)
+    try:
+        log_server.start()
+        status, _ = request_json(log_server.base_url, "GET", "/server/version", token="continuum-observe-token")
+        assert_status(status, 200, "observe may read the version")
+        status, _ = request_json(log_server.base_url, "GET", "/server/version", token="not-a-known-token")
+        assert_status(status, 401, "an unknown token is not signed in")
+        assert_true(refused_request_lines(log_server) == [],
+                    "an allowed request and one that is not signed in give no refusal line")
+
+        for attempt in range(3):
+            status, _ = request_json(
+                log_server.base_url, "DELETE", f"/k8s/delete/cluster-{attempt}?note=query-text",
+                token="continuum-observe-token", payload={"note": "body-text"},
+            )
+            assert_status(status, 403, "observe may not delete a cluster")
+        lines = refused_request_lines(log_server)
+        assert_true(len(lines) == 1, f"the same refusal is written once, got {lines}")
+        assert_true(
+            {key: lines[0].get(key) for key in ("account", "method", "required", "held")} == {
+                "account": "continuum-observer",
+                "method": "DELETE",
+                "required": "continuum:control",
+                "held": "continuum:observe",
+            },
+            f"the line names the account, the method and both levels: {lines[0]}",
+        )
+        assert_true(lines[0].get("route", "").startswith("/k8s/delete/("),
+                    f"the line has the route as registered: {lines[0]}")
+        assert_true(set(lines[0]) == {"account", "method", "route", "required", "held"},
+                    f"the line has no other field: {lines[0]}")
+        for text in ("cluster-", "query-text", "body-text", "continuum-observe-token"):
+            assert_true(text not in json.dumps(lines), f"{text} must not be in the line: {lines}")
+
+        status, _ = request_json(log_server.base_url, "DELETE", "/k8s/delete/cluster-0",
+                                 token="line-break-name-token")
+        assert_status(status, 403, "observe may not delete a cluster, whatever the account's name")
+        lines = refused_request_lines(log_server)
+        assert_true(len(lines) == 2, f"a line break in the name must not start another line: {lines}")
+        assert_true(lines[1].get("account") == TOKEN_IDENTITIES["line-break-name-token"]["user"],
+                    f"the name is kept, with its line breaks escaped: {lines[1]}")
+    finally:
+        log_server.stop()
+
+
+def test_access_log_has_one_line_per_request(backend: MockBackend) -> None:
+    """Line breaks in the path, the request id or the body do not start another log line."""
+    forged = "[WARN] authz refused: {}"
+    log_server = NmcServerProcess(backend.base_url)
+    try:
+        log_server.start()
+        request = urllib.request.Request(
+            f"{log_server.base_url}/no-such-path%0A{urllib.parse.quote(forged)}%0Dpath-end",
+            data=f'{{"note":\n{forged}\r\nbody-end"}}'.encode("utf-8"),
+            method="POST",
+            headers={"X-Request-ID": f"id%0A{urllib.parse.quote(forged)}%0Aid-end"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                status = response.status
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+        assert_status(status, 404, "a path without a route")
+
+        deadline = time.monotonic() + 5
+        lines: list[str] = []
+        while not lines and time.monotonic() < deadline:
+            log_text = log_server.log_path.read_text(encoding="utf-8", errors="replace")
+            lines = [line for line in log_text.splitlines() if line.startswith("[POST] /no-such-path")]
+            time.sleep(0.05)
+        assert_true(len(lines) == 1, f"the request gives one line: {lines}")
+        assert_true(all(text in lines[0] for text in ("path-end", "id-end", "body-end")),
+                    f"path, request id and body are all on that line: {lines[0]}")
+        assert_true(refused_request_lines(log_server) == [], "text from a request must not start a line")
+    finally:
+        log_server.stop()
 
 
 def test_tightened_routes_warn_phase(backend: MockBackend) -> None:
@@ -5818,6 +5911,8 @@ fi
         "NMC_PROVIDER_HEALTH_TIMEOUT_SECONDS": "2",
     }
     test_provider_mutations_require_dependency_policy(backend, provider_environment)
+    test_refused_requests_are_logged(backend)
+    test_access_log_has_one_line_per_request(backend)
     test_tightened_routes_warn_phase(backend)
     server = NmcServerProcess(backend.base_url, provider_environment=provider_environment)
     redfish_tmp_dir = tempfile.TemporaryDirectory(prefix="nmc-redfish-mock-")

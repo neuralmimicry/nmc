@@ -273,7 +273,7 @@ namespace NMC::Server::RouteAccess {
         }
 
         Requirement fromRule(const Rule& rule) {
-            return {rule.serviceKey, rule.accessLevel, rule.legacyAccessLevel, true};
+            return {rule.serviceKey, rule.accessLevel, rule.legacyAccessLevel, true, rule.pattern};
         }
     } // namespace
 
@@ -299,7 +299,7 @@ namespace NMC::Server::RouteAccess {
                 return fromRule(*candidate.rule);
             }
         }
-        return {"continuum", normalized == "GET" ? "observe" : "control", "", false};
+        return {"continuum", normalized == "GET" ? "observe" : "control", "", false, ""};
     }
 
     bool warnOnlyFromValue(const char* raw) {

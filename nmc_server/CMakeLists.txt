@@ -215,6 +215,7 @@ set(NMC_SERVER_SOURCES
         src/Core/HostMaintenance.cpp
         src/Core/HostMaintenanceAdapters.cpp
         src/Core/HttpServerTuning.cpp
+        src/Core/RefusedRequestLog.cpp
         src/Core/RouteAccess.cpp
         src/Core/K8sHandlers.cpp
         src/Core/K8sHandlers_Recovery.cpp
@@ -321,6 +322,11 @@ if (NMC_SERVER_BUILD_TESTS)
     )
     target_compile_definitions(nmc_route_access_test PRIVATE
             NMC_ROUTE_SOURCE_DIR="${CMAKE_SOURCE_DIR}/src/Core")
+    add_executable(nmc_refused_request_log_test
+            ${CMAKE_SOURCE_DIR}/../tests/unit/refused_request_log_test.cpp
+            src/Core/RefusedRequestLog.cpp
+    )
+    target_link_libraries(nmc_refused_request_log_test PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
     add_executable(nmc_deploy_runs_test
             ${CMAKE_SOURCE_DIR}/../tests/unit/deploy_runs_test.cpp
             src/Core/DeployRuns.cpp
@@ -333,6 +339,7 @@ if (NMC_SERVER_BUILD_TESTS)
         target_compile_options(nmc_bounded_lru_cache_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
         target_compile_options(nmc_host_maintenance_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
         target_compile_options(nmc_route_access_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        target_compile_options(nmc_refused_request_log_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
         target_compile_options(nmc_deploy_runs_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
 endif()

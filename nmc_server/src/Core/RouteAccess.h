@@ -30,6 +30,7 @@ namespace NMC::Server::RouteAccess {
         std::string accessLevel;
         std::string legacyAccessLevel;
         bool mapped = false; // false: no rule matched and the method default applied
+        std::string pattern; // the matched rule's pattern; "" when no rule matched
     };
 
     // Every rule, in match order. Exact rules are looked up first, so an

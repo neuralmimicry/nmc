@@ -2,6 +2,8 @@
 // Request logging, auth/session flows, access policy checks, and server metadata handlers.
 
 #include "APIRoutes.h"
+#include "LogText.h"
+#include "RefusedRequestLog.h"
 #include "RouteAccess.h"
 #include "Utils.h"
 #include "VersionCheck.h"
@@ -488,6 +490,38 @@ namespace NMC::Server {
             return claimsAllowServiceAccess(claims, serviceKey, accessLevel);
         }
 
+        // The highest level the caller holds for the service, found with the
+        // same check that decides about the request.
+        std::string heldAccessLevel(const nlohmann::json& claims, const std::string& serviceKey) {
+            for (const char* level : {SERVICE_ACCESS_CONTROL, SERVICE_ACCESS_USE,
+                                      SERVICE_ACCESS_OBSERVE, SERVICE_ACCESS_REQUEST}) {
+                if (claimsAllowRequirement(claims, serviceKey, level)) {
+                    return level;
+                }
+            }
+            return SERVICE_ACCESS_NONE;
+        }
+
+        void logRefusedRequest(const nlohmann::json& claims,
+                               const httplib::Request& req,
+                               const RouteAccess::Requirement& requirement) {
+            static RefusedRequestLog refusedRequests;
+            const auto line = refusedRequests.lineFor(
+                    {
+                            firstStringValue(claims, {"user"}, "unknown"),
+                            req.method,
+                            requirement.pattern,
+                            requirement.serviceKey,
+                            requirement.accessLevel,
+                            heldAccessLevel(claims, requirement.serviceKey)
+                    },
+                    std::chrono::steady_clock::now()
+            );
+            if (line) {
+                std::cerr << *line + "\n" << std::flush;
+            }
+        }
+
         // Every route's requirement comes from the explicit table in
         // RouteAccess.cpp (G5). In the NMC_AUTHZ_TIGHTENED_ROUTES=warn
         // rollout phase, a caller that only holds the level a raised route
@@ -504,13 +538,14 @@ namespace NMC::Server {
             if (!requirement.legacyAccessLevel.empty()
                 && RouteAccess::tightenedRoutesWarnOnly()
                 && claimsAllowRequirement(claims, requirement.serviceKey, requirement.legacyAccessLevel)) {
-                std::cerr << "[WARN] authz: " << firstStringValue(claims, {"user"}, "unknown")
+                std::cerr << "[WARN] authz: " << onOneLine(firstStringValue(claims, {"user"}, "unknown"))
                           << " holds " << requirement.serviceKey << ":" << requirement.legacyAccessLevel
-                          << " but " << req.method << " " << req.path << " now needs "
+                          << " but " << req.method << " " << onOneLine(req.path) << " now needs "
                           << requirement.serviceKey << ":" << requirement.accessLevel
                           << "; allowed because NMC_AUTHZ_TIGHTENED_ROUTES=warn" << std::endl;
                 return true;
             }
+            logRefusedRequest(claims, req, requirement);
             return false;
         }
 
@@ -532,12 +567,14 @@ namespace NMC::Server {
                 ? req.get_header_value("X-Request-ID")
                 : res.get_header_value("X-Request-ID");
 
-        std::cout << "[" << req.method << "] " << req.path;
+        // The path and the headers arrive decoded and the body is free text:
+        // each of them can hold a line break.
+        std::cout << "[" << req.method << "] " << onOneLine(req.path);
         if (!requestId.empty()) {
-            std::cout << " request_id=" << requestId;
+            std::cout << " request_id=" << onOneLine(requestId);
         }
         if (!req.body.empty() && shouldLogBody(req.path)) {
-            std::cout << " Body: " << redactBody(req.body);
+            std::cout << " Body: " << onOneLine(redactBody(req.body));
         } else if (!req.body.empty()) {
             std::cout << " Body: [redacted]";
         }
