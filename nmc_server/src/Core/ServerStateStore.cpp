@@ -148,6 +148,10 @@ namespace {
 
 namespace NMC::Server {
 
+    std::filesystem::path ServerStateStore::defaultSnapshotPath() {
+        return defaultServerSnapshotPath();
+    }
+
     ServerStateStore::ServerStateStore(Config config)
             : config_(std::move(config)) {
         if (config_.snapshotPath.empty()) {

@@ -79,6 +79,13 @@ struct K8sClientConfig {
     list_t* apiKeys = nullptr;
 };
 
+// A start that does not happen: says why in the log and on the terminal.
+static int refuseStart(const std::string& why) {
+    spdlog::critical("The server does not start: {}", why);
+    std::cerr << "[ERROR] The server does not start: " << why << std::endl;
+    return EXIT_FAILURE;
+}
+
 static void freeK8sClientConfig(K8sClientConfig& cfg) {
     if (cfg.basePath || cfg.sslConfig || cfg.apiKeys) {
         free_client_config(cfg.basePath, cfg.sslConfig, cfg.apiKeys);
@@ -219,6 +226,33 @@ int main(int argc, char* argv[]) {
         // nothing to stop or to save.
         NMC::Server::K8sHandlers::checkSettings();
 
+        // Before anything is started: where to listen.
+        const char* host = "0.0.0.0"; // Listen on all available network interfaces
+        int port = 8080;
+
+        // Optional listener override.
+        std::vector<std::string> args(argv + 1, argv + argc); // Convert argv to vector for easier parsing
+
+        for (size_t i = 0; i < args.size(); ++i) {
+            if (args[i] == "--port" || args[i] == "-p") {
+                if (i + 1 < args.size()) {
+                    try {
+                        port = std::stoi(args[i + 1]);
+                        // Basic port validation
+                        if (port <= 0 || port > 65535) {
+                            return refuseStart("Invalid port number " + std::to_string(port) + ". Must be 1-65535.");
+                        }
+                        i++; // Skip the next argument as it's the port value
+                    } catch (const std::exception& e) {
+                        return refuseStart(std::string("Invalid value for --port: ") + e.what());
+                    }
+                } else {
+                    return refuseStart("--port argument requires a value");
+                }
+            }
+            // Add other command-line arguments parsing here if needed in the future
+        }
+
         const char* authModeEnv = std::getenv("NMC_AUTH_MODE");
         const std::string authMode = authModeEnv ? std::string(authModeEnv) : "token";
         if (authMode == "off") {
@@ -294,13 +328,48 @@ int main(int argc, char* argv[]) {
             }
         }
         spdlog::info("Starting NMC server initialization");
-        // Phase 3: initialize Kubernetes C client globals and optional health monitor.
+        // Phase 3: lock the saved state and take the port. Until then nothing
+        // has read or changed the state and no thread runs, so a second server
+        // ends here without a trace. From the port on the kernel holds new
+        // connections; they are answered once everything is ready.
+        std::string whyNot;
+        if (!NMC::Server::APIRoutes::lockStateFiles(whyNot)) {
+            return refuseStart(whyNot);
+        }
+
+        httplib::Server svr; // Create an HTTP server instance
+
+        // Bounded worker pool, short keep-alive/read timeouts and per-domain
+        // bulkheads (NMC-G01): idle sockets and slow dependencies can no
+        // longer occupy every worker and stall /health with everything else.
+        auto routeBulkheads = NMC::Server::RouteBulkheads::fromEnvironment();
+        const auto httpTuning = NMC::Server::HttpServerTuning::fromEnvironment(
+                std::thread::hardware_concurrency(), routeBulkheads->totalLimit());
+        httpTuning.apply(svr);
+        if (!httpTuning.takePort(svr, host, port, whyNot)) {
+            return refuseStart(whyNot);
+        }
+        const auto portTaken = std::chrono::steady_clock::now();
+        spdlog::info("Port {} taken; loading the saved state", port);
+
+        // Phase 4: initialize Kubernetes C client globals and register the API
+        // routes, which loads the saved state and starts the workers.
         K8sClientConfig k8sConfig{};
         apiClient_setupGlobalEnv();
         apiClient_t* k8s = createK8sClientFromKubeconfig(k8sConfig);
         spdlog::info("Kubernetes C client global environment set up");
 
-        // start health-monitor thread
+        NMC::Server::APIRoutes apiRoutes(svr);
+
+        routeBulkheads->install(svr);
+        spdlog::info("HTTP server tuning: {}", httpTuning.describe());
+        for (const auto& domain : routeBulkheads->domains()) {
+            spdlog::info("HTTP bulkhead {}: limit {}", domain.name,
+                         routeBulkheads->enabled() && domain.limit > 0 ? std::to_string(domain.limit) : std::string("unbounded"));
+        }
+
+        // The health-monitor thread has no end, so it starts only when nothing
+        // can stop the start any more.
         const bool monitorEnabled = k8sHealthMonitorEnabled();
         if (k8s && monitorEnabled) {
             std::thread monitorThread(monitorK8sHealth, k8s);
@@ -315,61 +384,14 @@ int main(int argc, char* argv[]) {
             spdlog::warn("K8s health monitor is disabled due to Kubernetes client initialization failure");
         }
 
-        httplib::Server svr; // Create an HTTP server instance
-
-        // Phase 4: register API routes and start HTTP listener.
-        NMC::Server::APIRoutes apiRoutes(svr);
-
-        // Bounded worker pool, short keep-alive/read timeouts and per-domain
-        // bulkheads (NMC-G01): idle sockets and slow dependencies can no
-        // longer occupy every worker and stall /health with everything else.
-        auto routeBulkheads = NMC::Server::RouteBulkheads::fromEnvironment();
-        const auto httpTuning = NMC::Server::HttpServerTuning::fromEnvironment(
-                std::thread::hardware_concurrency(), routeBulkheads->totalLimit());
-        httpTuning.apply(svr);
-        routeBulkheads->install(svr);
-        spdlog::info("HTTP server tuning: {}", httpTuning.describe());
-        for (const auto& domain : routeBulkheads->domains()) {
-            spdlog::info("HTTP bulkhead {}: limit {}", domain.name,
-                         routeBulkheads->enabled() && domain.limit > 0 ? std::to_string(domain.limit) : std::string("unbounded"));
-        }
-
-        // Listen on port 8080 (you can change this)
-        const char* host = "0.0.0.0"; // Listen on all available network interfaces
-        int port = 8080;
-
-        // Optional listener override.
-        std::vector<std::string> args(argv + 1, argv + argc); // Convert argv to vector for easier parsing
-
-        for (size_t i = 0; i < args.size(); ++i) {
-            if (args[i] == "--port" || args[i] == "-p") {
-                if (i + 1 < args.size()) {
-                    try {
-                        port = std::stoi(args[i + 1]);
-                        // Basic port validation
-                        if (port <= 0 || port > 65535) {
-                            spdlog::error("Invalid port number {}. Must be 1-65535.", port);
-                            return EXIT_FAILURE;
-                        }
-                        i++; // Skip the next argument as it's the port value
-                    } catch (const std::exception& e) {
-                        spdlog::error("Invalid value for --port: {}", e.what());
-                        return EXIT_FAILURE;
-                    }
-                } else {
-                    spdlog::error("--port argument requires a value");
-                    return EXIT_FAILURE;
-                }
-            }
-            // Add other command-line arguments parsing here if needed in the future
-        }
-
-        spdlog::info("NMC Server listening on http://{}:{}", host, port);
+        spdlog::info("NMC Server listening on http://{}:{}, {} ms after it took the port", host, port,
+                     std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - portTaken).count());
         spdlog::info("Press Ctrl+C to stop the server");
 
         // Phase 5: blocking serve loop.
-        if (!svr.listen(host, port)) {
-            spdlog::critical("Could not start server on {}:{}", host, port);
+        if (!svr.listen_after_bind()) {
+            spdlog::critical("The server on {}:{} stopped listening", host, port);
             if (k8s) {
                 apiClient_free(k8s);
             }
@@ -393,8 +415,7 @@ int main(int argc, char* argv[]) {
         spdlog::critical("Shutting down due to invalid regex usage");
         return EXIT_FAILURE;
     } catch (const std::exception& ex) {
-        spdlog::critical("Unhandled exception: {}", ex.what());
-        return EXIT_FAILURE;
+        return refuseStart(ex.what());
     } catch (...) {
         spdlog::critical("Unknown fatal error encountered");
         return EXIT_FAILURE;

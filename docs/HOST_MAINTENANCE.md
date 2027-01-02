@@ -162,6 +162,9 @@ in a local file, so a restart of Continuum resumes it where it stopped.
     Slurm reason. In that state it starts nothing (`503`) and holds BMC power
     actions on **every** device, configured or not, because it cannot tell
     which hosts are down on purpose.
+  - Only one server uses the file: Continuum locks it at the start, and before
+    the first write or step if the directory becomes writable only later (see
+    "One server per state file" in `ARCHITECTURE.md`).
 - **A write that fails stops the step.** Continuum takes no further external
   step until the state persists again, and reports `state_error` in the list
   view.

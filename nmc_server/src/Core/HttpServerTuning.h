@@ -64,7 +64,20 @@ namespace NMC::Server {
         /// Applies the settings and installs the bounded thread pool.
         void apply(httplib::Server& server) const;
 
+        /// Takes @p port for @p server, after apply(). From here on the kernel
+        /// holds new connections until the server listens. Returns false with
+        /// the reason in @p why when the port is not free. @p address is an
+        /// IPv4 address; 0.0.0.0 is all of them.
+        ///
+        /// The port belongs to this server alone: the library would share it
+        /// with any other server of the same user (SO_REUSEPORT), and each
+        /// would then answer a part of the requests from its own state.
+        bool takePort(httplib::Server& server, const std::string& address, int port, std::string& why) const;
+
         std::string describe() const;
+
+    private:
+        void setSocketOptions(httplib::Server& server, bool shared) const;
     };
 
     /// Concurrency caps for slow route domains.

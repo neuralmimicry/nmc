@@ -147,6 +147,10 @@ namespace {
 
 namespace NMC::Server {
 
+    std::filesystem::path TraceyStateStore::defaultSnapshotPath() {
+        return defaultTraceySnapshotPath();
+    }
+
     TraceyStateStore::TraceyStateStore(Config config)
             : config_(std::move(config)) {
         if (config_.snapshotPath.empty()) {

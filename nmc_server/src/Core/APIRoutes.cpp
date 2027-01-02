@@ -1,6 +1,7 @@
 // server/APIRoutes.cpp
 #include "APIRoutes.h"
 #include "RouteAccess.h"
+#include "StateFileLock.h"
 #include "K8sHandlers.h"
 #include "DeviceManagement.h"
 #include "HostMaintenance.h"
@@ -40,11 +41,8 @@ namespace NMC::Server {
 
     namespace {
 #include "APIRoutes_InternalHelpers.inl"
-    }
 
-    APIRoutes::APIRoutes(httplib::Server& svr) {
-        deviceManagement = std::make_unique<DeviceManagement>();
-        auto envOr = [](const char* primary, const char* fallback) -> const char* {
+        const char* envOr(const char* primary, const char* fallback) {
             const char* val = std::getenv(primary);
             if (val && *val) {
                 return val;
@@ -54,8 +52,56 @@ namespace NMC::Server {
                 return val;
             }
             return nullptr;
-        };
+        }
 
+        std::filesystem::path serverStateFile() {
+            const char* root = envOr("NMC_SERVER_STATE_ROOT", "NM_SERVER_STATE_ROOT");
+            if (!root) {
+                root = envOr("NMC_STATE_ROOT", "NM_STATE_ROOT");
+            }
+            if (!root) {
+                root = envOr("NMC_TRACEY_STATE_ROOT", "NM_TRACEY_STATE_ROOT");
+            }
+            return root && !trim(root).empty() ? std::filesystem::path(trim(root)) / "server_state_snapshot.json"
+                                               : ServerStateStore::defaultSnapshotPath();
+        }
+
+        std::filesystem::path traceyStateFile() {
+            const char* root = envOr("NMC_TRACEY_STATE_ROOT", "NM_TRACEY_STATE_ROOT");
+            return root && !trim(root).empty() ? std::filesystem::path(trim(root)) / "tracey_state_snapshot.json"
+                                               : TraceyStateStore::defaultSnapshotPath();
+        }
+    }
+
+    bool APIRoutes::lockStateFiles(std::string& why) {
+        StateFileLocks& locks = StateFileLocks::ofThisProcess();
+        for (const auto& file : {serverStateFile(), traceyStateFile()}) {
+            std::error_code ignored;  // the lock says what is wrong with the folder
+            std::filesystem::create_directories(file.parent_path(), ignored);
+            const StateFileLocks::Result lock = locks.take(file);
+            if (!lock.held()) {
+                why = lock.why;
+                return false;
+            }
+        }
+        // Without a folder for their state these two stay closed, and the
+        // server runs all the same.
+        using Function = std::pair<const char*, std::filesystem::path>;
+        for (const auto& [name, file] : {Function{"Provider operations", ProviderComputeJobManager::statePathFromEnvironment()},
+                                         Function{"Host maintenance", hostMaintenanceStateFile()}}) {
+            const StateFileLocks::Result lock = locks.take(file);
+            if (lock.outcome == StateFileLocks::Outcome::NotWritable) {
+                std::cerr << "[WARN] " << name << " stays closed: " << lock.why << std::endl;
+            } else if (!lock.held()) {
+                why = lock.why;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    APIRoutes::APIRoutes(httplib::Server& svr) {
+        deviceManagement = std::make_unique<DeviceManagement>();
         const char* authModeEnv = envOr("NMC_AUTH_MODE", "NM_AUTH_MODE");
         authMode = authModeEnv ? toLower(std::string(authModeEnv)) : "";
         if (authMode.empty()) {
@@ -299,18 +345,6 @@ namespace NMC::Server {
             std::cerr << "[WARN] " << traceyDiscoveryInactiveReason << std::endl;
         }
 
-        const char* serverStateRootEnv = envOr("NMC_SERVER_STATE_ROOT", "NM_SERVER_STATE_ROOT");
-        if (!serverStateRootEnv) {
-            serverStateRootEnv = envOr("NMC_STATE_ROOT", "NM_STATE_ROOT");
-        }
-        if (!serverStateRootEnv) {
-            serverStateRootEnv = envOr("NMC_TRACEY_STATE_ROOT", "NM_TRACEY_STATE_ROOT");
-        }
-        std::filesystem::path serverStateSnapshotPath;
-        if (serverStateRootEnv && !trim(serverStateRootEnv).empty()) {
-            serverStateSnapshotPath = std::filesystem::path(trim(serverStateRootEnv)) / "server_state_snapshot.json";
-        }
-
         std::string serverPostgresDsn;
         if (const char* serverDsnEnv = envOr("NMC_SERVER_POSTGRES_DSN", "NM_SERVER_POSTGRES_DSN")) {
             serverPostgresDsn = trim(serverDsnEnv);
@@ -349,7 +383,7 @@ namespace NMC::Server {
                 60000
         );
         serverStateStore = std::make_unique<ServerStateStore>(ServerStateStore::Config{
-                serverStateSnapshotPath,
+                serverStateFile(),
                 serverStateSnapshotFlushMs,
                 serverPostgresDsn,
                 "primary",
@@ -366,11 +400,6 @@ namespace NMC::Server {
             }
         }
 
-        const char* traceyStateRootEnv = envOr("NMC_TRACEY_STATE_ROOT", "NM_TRACEY_STATE_ROOT");
-        std::filesystem::path traceyStateSnapshotPath;
-        if (traceyStateRootEnv && !trim(traceyStateRootEnv).empty()) {
-            traceyStateSnapshotPath = std::filesystem::path(trim(traceyStateRootEnv)) / "tracey_state_snapshot.json";
-        }
         std::string traceyPostgresDsn;
         if (const char* traceyDsnEnv = envOr("NMC_TRACEY_POSTGRES_DSN", "NM_TRACEY_POSTGRES_DSN")) {
             traceyPostgresDsn = trim(traceyDsnEnv);
@@ -396,7 +425,7 @@ namespace NMC::Server {
                 60000
         );
         traceyStateStore = std::make_unique<TraceyStateStore>(TraceyStateStore::Config{
-                traceyStateSnapshotPath,
+                traceyStateFile(),
                 traceyStateSnapshotFlushMs,
                 traceyPostgresDsn,
                 [this](int64_t snapshotTs) {

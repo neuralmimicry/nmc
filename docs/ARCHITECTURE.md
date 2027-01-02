@@ -164,6 +164,34 @@ a client that opens hundreds of such connections can still exhaust the pool
 for a few seconds. Per-client connection limits belong in the reverse proxy
 in front of Continuum.
 
+### 3.4 Start: saved state, port, then everything else
+
+`nmc_server` starts in this order:
+
+1. It checks its settings and the port number.
+2. It locks its state files (see 6.1).
+3. It takes the port.
+4. It loads the state and starts the workers.
+5. It answers requests.
+
+A start that is refused in steps 1 to 3 has neither read nor changed any state
+and has started no thread. Any failure ends the process with exit code 1 and one
+`The server does not start:` line, in the log file and on stderr.
+
+Requests that arrive in step 4 wait in the kernel's queue and are answered in
+step 5, so nobody reads half of the state. The log says how long that took:
+`NMC Server listening on http://0.0.0.0:8080, 240 ms after it took the port`.
+
+The port belongs to one server. Earlier versions shared it (`SO_REUSEPORT`)
+with every other server of the same user. Connections that a server closed stay
+on its port for about a minute, and they remember how it was taken:
+
+- **A start after an earlier version** finds them, makes sure that nobody
+  listens on the port, and takes it beside them.
+- **Going back to an earlier version** can take about a minute: the earlier
+  version is refused until the connections of the newer one are gone. With
+  `Restart=on-failure` systemd repeats the start until then.
+
 ## 4. Authentication and Identity
 
 Server auth modes:
@@ -259,6 +287,36 @@ Non-persistent inside this repo's server process:
 - vcluster configuration registry (`vclusterConfigsRef`)
 
 This means a server restart can drop some control-plane metadata even when underlying Kubernetes resources continue to exist.
+
+### 6.1 One server per state file
+
+Each server keeps its state in memory and writes all of it back after a
+change, so two servers on one state file would undo each other's changes.
+`nmc_server` therefore locks each of its state files at the start and keeps the
+lock until the process ends (`nmc_server/src/Core/StateFileLock.*`):
+
+| State file | Without the lock |
+|---|---|
+| Server state, Tracey state | The server does not start. |
+| Provider jobs, host maintenance | In use by another server, or no lock possible: the server does not start. Folder missing or not writable: the server starts, this function stays closed, and a `[WARN]` line says so. |
+
+- The lock file is `<state file>.lock`. The kernel's lock on it counts, not that
+  the file exists: a file that was left over stops nobody. It holds the pid of
+  its last owner, for the message `is already in use by pid N` only. Nobody
+  needs to delete it, also not before a return to an earlier version, which
+  ignores it.
+- Child processes do not inherit the lock.
+- The folder must be on a file system that supports file locks.
+- Host maintenance looks at its folder again before each write. If the folder
+  appears or becomes writable while the server runs, it takes the lock first.
+  State that it finds there then is not overwritten: it is loaded at the next
+  start, and until then every host is held.
+- With PostgreSQL as the store the server needs its state folder too, and does
+  not start when it cannot write there. Earlier versions did. Make the folder
+  writable, or name another one in `NMC_SERVER_STATE_ROOT` and
+  `NMC_TRACEY_STATE_ROOT`.
+- The database itself has no such lock. Two servers with the same database and
+  different state folders are not kept apart.
 
 ## 7. Safety and Reliability Patterns
 

@@ -3,13 +3,19 @@
 
 #include "HttpServerTuning.h"
 
+#include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <sstream>
 
@@ -96,6 +102,75 @@ namespace NMC::Server {
                 {"recruit", 2},            // /node/recruit (ssh, scp, ansible)
         }};
 
+        constexpr int kAnswerWaitSeconds = 2;
+
+        /// A socket of this function only; no child process inherits it.
+        class ProbeSocket {
+        public:
+            ProbeSocket() : fd_(::socket(AF_INET, SOCK_STREAM, 0)) {
+                if (fd_ >= 0) {
+                    (void)::fcntl(fd_, F_SETFD, FD_CLOEXEC);
+                }
+            }
+            ~ProbeSocket() {
+                if (fd_ >= 0) {
+                    ::close(fd_);
+                }
+            }
+            ProbeSocket(const ProbeSocket&) = delete;
+            ProbeSocket& operator=(const ProbeSocket&) = delete;
+            int fd() const { return fd_; }
+
+        private:
+            int fd_;
+        };
+
+        /// 0 when a server could take the address for itself, else the errno.
+        int tryAddress(const sockaddr_in& address) {
+            const ProbeSocket probe;
+            const int on = 1;
+            if (probe.fd() < 0 ||
+                ::setsockopt(probe.fd(), SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) != 0 ||
+                ::bind(probe.fd(), reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) {
+                return errno;
+            }
+            return 0;
+        }
+
+        /// Empty when the kernel refuses a connection to the address, so that
+        /// nobody listens there; else what was found instead.
+        std::string whoListens(sockaddr_in address) {
+            if (address.sin_addr.s_addr == htonl(INADDR_ANY)) {
+                address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            }
+            const ProbeSocket probe;
+            int error = 0;
+            if (probe.fd() < 0 || ::fcntl(probe.fd(), F_SETFL, O_NONBLOCK) != 0) {
+                error = errno;
+            } else if (::connect(probe.fd(), reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) {
+                error = errno;
+                if (error == EINPROGRESS) {
+                    pollfd waiting{probe.fd(), POLLOUT, 0};
+                    int ready = 0;
+                    do {
+                        ready = ::poll(&waiting, 1, kAnswerWaitSeconds * 1000);
+                    } while (ready < 0 && errno == EINTR);
+                    socklen_t length = sizeof(error);
+                    if (ready == 0) {
+                        return "no answer within " + std::to_string(kAnswerWaitSeconds) + " s, port not free";
+                    }
+                    if (ready < 0 || ::getsockopt(probe.fd(), SOL_SOCKET, SO_ERROR, &error, &length) != 0) {
+                        error = errno;
+                    }
+                }
+            }
+            if (error == ECONNREFUSED) {
+                return {};
+            }
+            return error == 0 ? "a server answers on it"
+                              : std::string("port not free, and the check who uses it failed: ") + std::strerror(error);
+        }
+
     } // namespace
 
     HttpServerTuning HttpServerTuning::fromEnvironment(unsigned hardwareThreads, size_t reservedForBulkheads) {
@@ -129,9 +204,18 @@ namespace NMC::Server {
         server.set_keep_alive_max_count(keepAliveMaxRequests);
         server.set_read_timeout(readTimeoutSeconds, 0);
         server.set_write_timeout(writeTimeoutSeconds, 0);
+        setSocketOptions(server, false);
+    }
+
+    void HttpServerTuning::setSocketOptions(httplib::Server& server, bool shared) const {
         const int deferSeconds = deferAcceptSeconds;
-        server.set_socket_options([deferSeconds](socket_t sock) {
-            httplib::default_socket_options(sock);
+        server.set_socket_options([deferSeconds, shared](socket_t sock) {
+            const int on = 1;
+            if (::setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) != 0 ||
+                (shared && ::setsockopt(sock, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on)) != 0)) {
+                std::cerr << "[WARN] The options for the listening socket could not be set: "
+                          << std::strerror(errno) << std::endl;
+            }
 #ifdef TCP_DEFER_ACCEPT
             if (deferSeconds > 0 &&
                 ::setsockopt(sock, IPPROTO_TCP, TCP_DEFER_ACCEPT, &deferSeconds, sizeof(deferSeconds)) != 0) {
@@ -141,6 +225,43 @@ namespace NMC::Server {
             (void)deferSeconds;
 #endif
         });
+    }
+
+    bool HttpServerTuning::takePort(httplib::Server& server, const std::string& address, int port,
+                                    std::string& why) const {
+        const std::string name = "Port " + std::to_string(port) + " could not be taken: ";
+        sockaddr_in wanted{};
+        wanted.sin_family = AF_INET;
+        wanted.sin_port = htons(static_cast<uint16_t>(port));
+        if (::inet_pton(AF_INET, address.c_str(), &wanted.sin_addr) != 1) {
+            why = name + "'" + address + "' is not an IPv4 address.";
+            return false;
+        }
+
+        const int error = tryAddress(wanted);
+        if (error != 0 && error != EADDRINUSE) {
+            why = name + std::strerror(error) + ".";
+            return false;
+        }
+        if (error == EADDRINUSE) {
+            // Either a server has the port, or only connections are left that
+            // an earlier server closed. Earlier versions shared their port,
+            // and for about a minute the kernel gives the port of such a
+            // connection only to a server that shares it too. That is safe
+            // when nobody listens: the next server is refused all the same.
+            const std::string found = whoListens(wanted);
+            if (!found.empty()) {
+                why = name + found + ".";
+                return false;
+            }
+            std::cerr << "[INFO] Port " << port << " still has connections of an earlier server." << std::endl;
+            setSocketOptions(server, true);
+        }
+        if (!server.bind_to_port(address, port)) {
+            why = name + "another program holds it.";
+            return false;
+        }
+        return true;
     }
 
     std::string HttpServerTuning::describe() const {

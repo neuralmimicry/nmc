@@ -14,6 +14,7 @@
 #include <atomic>
 #include <deque>
 #include <functional>
+#include <filesystem>
 
 // Include data models
 #include "../Models/Bucket.h"
@@ -66,6 +67,14 @@ namespace NMC::Server {
          * @param svr Reference to the httplib::Server instance to register routes on.
          */
         APIRoutes(httplib::Server& svr);
+
+        /**
+         * @brief Locks the files with the saved state for this process.
+         *
+         * main() calls this before the constructor, which reads them.
+         * @param why Why the server must not start, when the result is false.
+         */
+        static bool lockStateFiles(std::string& why);
 
         /**
          * @brief Destructor for APIRoutes.
@@ -381,6 +390,7 @@ namespace NMC::Server {
         void registerGitHubActionsRoutes(httplib::Server& svr, const RouteGuard& guard);
         void registerHostMaintenanceRoutes(httplib::Server& svr, const RouteGuard& guard);
         void initHostMaintenance();
+        static std::filesystem::path hostMaintenanceStateFile();
         void registerDeployRoutes(httplib::Server& svr, const RouteGuard& guard);
         void initDeployRuns();
         void handleHostMaintenanceList(const httplib::Request& req, httplib::Response& res);
